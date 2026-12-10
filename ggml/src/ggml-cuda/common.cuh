@@ -1565,6 +1565,8 @@ struct ggml_cuda_mm_fusion_args_device {
     const void * shared_gate = nullptr;
     float * shared_dst = nullptr;
     uint32_t shared_stride_col_dst = 0;
+    const void * x_sf = nullptr;    // scales of x and gate in the split NVFP4 layout (nvfp4-split.cuh), else nullptr
+    const void * gate_sf = nullptr;
 };
 
 struct ggml_cuda_kernel_launch_params {

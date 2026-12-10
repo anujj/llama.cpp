@@ -73,6 +73,8 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/nvfp4-split.cuh"
+#include "ggml-cuda/cutlass-nvfp4.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -1046,6 +1048,42 @@ static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
     return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer;
 }
 
+// tensor->extra of the weights stored in the split NVFP4 layout
+static int ggml_cuda_nvfp4_split_tag;
+
+const uint8_t * ggml_cuda_nvfp4_split_sf(const ggml_tensor * tensor) {
+    if (tensor == nullptr || tensor->extra != &ggml_cuda_nvfp4_split_tag || tensor->view_src != nullptr) {
+        return nullptr;
+    }
+    return (const uint8_t *) tensor->data + tensor->ne[0]*tensor->ne[1]/2;
+}
+
+bool ggml_cuda_nvfp4_split_any(const ggml_tensor * tensor) {
+    if (tensor == nullptr) {
+        return false;
+    }
+    return ggml_cuda_nvfp4_split_sf(tensor->view_src ? tensor->view_src : tensor) != nullptr;
+}
+
+// The root tensor holding the bytes of tensor if they are in the split layout (offset becomes relative to the root), else nullptr.
+// A new candidate weight is registered on its first upload.
+static const ggml_tensor * ggml_backend_cuda_nvfp4_split_root(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, size_t & offset, bool upload) {
+    if (tensor->type != GGML_TYPE_NVFP4) {
+        return nullptr;
+    }
+    const ggml_tensor * root = tensor->view_src ? tensor->view_src : tensor;
+    if (ggml_cuda_nvfp4_split_sf(root) == nullptr) {
+        ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
+        if (!upload || tensor->view_src || tensor->extra != nullptr || !ggml_cuda_nvfp4_split_enabled(ctx->device) ||
+                !ggml_cuda_nvfp4_split_candidate(tensor) || ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_COMPUTE) {
+            return nullptr;
+        }
+        const_cast<ggml_tensor *>(tensor)->extra = &ggml_cuda_nvfp4_split_tag;
+    }
+    offset += (const char *) tensor->data - (const char *) root->data;
+    return root;
+}
+
 static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
     return ctx->dev_ptr;
@@ -1085,6 +1123,11 @@ static void ggml_backend_cuda_buffer_set_tensor(ggml_backend_buffer_t buffer, gg
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (const ggml_tensor * root = ggml_backend_cuda_nvfp4_split_root(buffer, tensor, offset, true)) {
+        ggml_cuda_nvfp4_split_set((uint8_t *) root->data, root->ne[1], root->ne[0], data, offset, size, cudaStreamPerThread);
+        CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1093,6 +1136,10 @@ static void ggml_backend_cuda_buffer_get_tensor(ggml_backend_buffer_t buffer, co
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    if (const ggml_tensor * root = ggml_backend_cuda_nvfp4_split_root(buffer, tensor, offset, false)) {
+        ggml_cuda_nvfp4_split_get((const uint8_t *) root->data, root->ne[1], root->ne[0], data, offset, size, cudaStreamPerThread);
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
@@ -1102,6 +1149,13 @@ static void ggml_backend_cuda_buffer_set_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    size_t offset_root = offset;
+    if (ggml_backend_cuda_nvfp4_split_root(buffer, tensor, offset_root, true)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_buffer_set_tensor(buffer, tensor, (const char *) data + i*stride_data, offset + i*stride_tensor, size);
+        }
+        return;
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1112,6 +1166,13 @@ static void ggml_backend_cuda_buffer_get_tensor_2d(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+    size_t offset_root = offset;
+    if (ggml_backend_cuda_nvfp4_split_root(buffer, tensor, offset_root, false)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_buffer_get_tensor(buffer, tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size);
+        }
+        return;
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cudaStreamPerThread));
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
@@ -1121,6 +1182,20 @@ static void ggml_backend_cuda_buffer_set_tensor_n(ggml_backend_buffer_t buffer, 
     ggml_backend_cuda_buffer_context * ctx = (ggml_backend_cuda_buffer_context *)buffer->context;
 
     ggml_cuda_set_device(ctx->device);
+
+    for (size_t i = 0; i < n_tensors; i++) {
+        size_t offset_root = offsets[i];
+        ggml_backend_buffer_t buf_i = tensors[i]->view_src ? tensors[i]->view_src->buffer : tensors[i]->buffer;
+        if (sizes[i] != 0 && ggml_backend_cuda_nvfp4_split_root(buf_i, tensors[i], offset_root, true)) {
+            for (size_t j = 0; j < n_tensors; j++) {
+                if (sizes[j] != 0) {
+                    ggml_backend_buffer_t buf_j = tensors[j]->view_src ? tensors[j]->view_src->buffer : tensors[j]->buffer;
+                    ggml_backend_cuda_buffer_set_tensor(buf_j, tensors[j], data[j], offsets[j], sizes[j]);
+                }
+            }
+            return;
+        }
+    }
 
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_set_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
@@ -1147,6 +1222,18 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 
     ggml_cuda_set_device(ctx->device);
 
+    for (size_t i = 0; i < n_tensors; i++) {
+        if (sizes[i] != 0 && ggml_cuda_nvfp4_split_any(tensors[i])) {
+            for (size_t j = 0; j < n_tensors; j++) {
+                if (sizes[j] != 0) {
+                    ggml_backend_buffer_t buf_j = tensors[j]->view_src ? tensors[j]->view_src->buffer : tensors[j]->buffer;
+                    ggml_backend_cuda_buffer_get_tensor(buf_j, tensors[j], data[j], offsets[j], sizes[j]);
+                }
+            }
+            return;
+        }
+    }
+
     if (!ggml_cuda_pinned_memory_disabled() &&
             ggml_cuda_get_tensor_n(ctx->device, tensors, data, offsets, sizes, n_tensors)) {
         return;
@@ -1168,6 +1255,10 @@ static void ggml_backend_cuda_buffer_get_tensor_n(ggml_backend_buffer_t buffer, 
 }
 
 static bool ggml_backend_cuda_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    if (ggml_cuda_nvfp4_split_any(src) || ggml_cuda_nvfp4_split_any(dst) ||
+            (ggml_cuda_nvfp4_split_enabled(((ggml_backend_cuda_buffer_context *) buffer->context)->device) && dst->type == GGML_TYPE_NVFP4)) {
+        return false;
+    }
     if (ggml_backend_buffer_is_cuda(src->buffer)) {
         ggml_backend_cuda_buffer_context * src_ctx = (ggml_backend_cuda_buffer_context *)src->buffer->context;
         ggml_backend_cuda_buffer_context * dst_ctx = (ggml_backend_cuda_buffer_context *)dst->buffer->context;
@@ -1198,6 +1289,10 @@ static bool ggml_backend_cuda_buffer_cpy_tensor_n(ggml_backend_buffer_t buffer, 
     for (size_t i = 0; i < n_tensors; i++) {
         ggml_backend_buffer_t src_buf = srcs[i]->view_src ? srcs[i]->view_src->buffer : srcs[i]->buffer;
         if (!ggml_backend_buffer_is_cuda(src_buf)) {
+            return false;
+        }
+        if (ggml_cuda_nvfp4_split_any(srcs[i]) || ggml_cuda_nvfp4_split_any(dsts[i]) ||
+                (ggml_cuda_nvfp4_split_enabled(dst_ctx->device) && dsts[i]->type == GGML_TYPE_NVFP4)) {
             return false;
         }
     }
@@ -2220,6 +2315,22 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         return false;
     }
 
+    // split NVFP4 weights: CUTLASS for large batches, MMVQ, few-row MMQ and MMQ read them directly, every other path a temporary block_nvfp4 copy
+    if (ggml_cuda_nvfp4_split_any(src0)) {
+        if (ggml_cuda_cutlass_supports_mul_mat(src0, src1, dst)) {
+            ggml_cuda_cutlass_mul_mat(ctx, src0, src1, ggml_get_src_scale(dst, 0), dst);
+            return true;
+        }
+        const int  cc_dev = ggml_cuda_info().devices[ctx.device].cc;
+        const bool native = ggml_cuda_nvfp4_split_sf(src0) != nullptr && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) &&
+            dst->type == GGML_TYPE_F32 && (ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc_dev) ||
+            ggml_cuda_should_use_mmvq(src0->type, cc_dev, ne11) || ggml_cuda_should_use_mmq(src0->type, cc_dev, ne11, 0));
+        if (!native) {
+            ggml_cuda_nvfp4_split_unpacked tmp(ctx, src0);
+            return ggml_cuda_mul_mat(ctx, tmp.get(), src1, dst);
+        }
+    }
+
     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales
     const bool scale_fold = ggml_get_src_scale(dst, 0) != NULL &&
         src0->type == GGML_TYPE_NVFP4 && ggml_nelements(ggml_get_src_scale(dst, 0)) == 1;
@@ -2582,6 +2693,17 @@ static void ggml_cuda_op_mul_mat_scale(ggml_backend_cuda_context & ctx, ggml_ten
 }
 
 static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct ggml_tensor * dst) {
+    // ops without a split NVFP4 path read a temporary copy of the weight in the block_nvfp4 layout
+    if (dst->op != GGML_OP_MUL_MAT && ggml_cuda_nvfp4_split_enabled(ctx.device)) {
+        for (int i = 0; i < GGML_MAX_SRC; ++i) {
+            if (dst->src[i] && ggml_cuda_nvfp4_split_any(dst->src[i])) {
+                ggml_cuda_nvfp4_split_unpacked tmp(ctx, dst->src[i]);
+                ggml_tensor node = *dst;
+                node.src[i] = const_cast<ggml_tensor *>(tmp.get());
+                return ggml_cuda_compute_forward(ctx, &node);
+            }
+        }
+    }
     switch (dst->op) {
         case GGML_OP_ARGMAX:
             ggml_cuda_argmax(ctx, dst);
@@ -2981,6 +3103,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    size_t offset_root = offset;
+    if (const ggml_tensor * root = ggml_backend_cuda_nvfp4_split_root(buf, tensor, offset_root, true)) {
+        ggml_cuda_nvfp4_split_set((uint8_t *) root->data, root->ne[1], root->ne[0], data, offset_root, size, cuda_ctx->stream());
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
 
@@ -2990,6 +3117,11 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    size_t offset_root = offset;
+    if (const ggml_tensor * root = ggml_backend_cuda_nvfp4_split_root(buf, tensor, offset_root, false)) {
+        ggml_cuda_nvfp4_split_get((const uint8_t *) root->data, root->ne[1], root->ne[0], data, offset_root, size, cuda_ctx->stream());
+        return;
+    }
     CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
 
@@ -3000,6 +3132,13 @@ static void ggml_backend_cuda_set_tensor_2d_async(ggml_backend_t backend, struct
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    size_t offset_root = offset;
+    if (ggml_backend_cuda_nvfp4_split_root(buf, tensor, offset_root, true)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_set_tensor_async(backend, tensor, (const char *) data + i*stride_data, offset + i*stride_tensor, size);
+        }
+        return;
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
         (char *) tensor->data + offset, stride_tensor, data, stride_data, size, n_copies, cudaMemcpyHostToDevice, cuda_ctx->stream()));
 }
@@ -3011,6 +3150,12 @@ static void ggml_backend_cuda_get_tensor_2d_async(ggml_backend_t backend, const 
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
+    if (ggml_cuda_nvfp4_split_any(tensor)) {
+        for (size_t i = 0; i < n_copies; ++i) {
+            ggml_backend_cuda_get_tensor_async(backend, tensor, (char *) data + i*stride_data, offset + i*stride_tensor, size);
+        }
+        return;
+    }
     CUDA_CHECK(cudaMemcpy2DAsync(
         data, stride_data, (const char *) tensor->data + offset, stride_tensor, size, n_copies, cudaMemcpyDeviceToHost, cuda_ctx->stream()));
 }
@@ -3020,6 +3165,11 @@ static bool ggml_backend_cuda_cpy_tensor_async(ggml_backend_t backend_src, ggml_
     ggml_backend_buffer_t buf_dst = dst->view_src ? dst->view_src->buffer : dst->buffer;
 
     if (!ggml_backend_is_cuda(backend_src) || !ggml_backend_is_cuda(backend_dst)) {
+        return false;
+    }
+
+    if (ggml_cuda_nvfp4_split_any(src) || ggml_cuda_nvfp4_split_any(dst) ||
+            (dst->type == GGML_TYPE_NVFP4 && ggml_cuda_nvfp4_split_enabled(((ggml_backend_cuda_context *) backend_dst->context)->device))) {
         return false;
     }
 

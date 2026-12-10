@@ -131,6 +131,42 @@ if (CUDAToolkit_FOUND)
 
     target_link_libraries(ggml-cuda PRIVATE ${CMAKE_DL_LIBS})
 
+    if (GGML_CUDA_CUTLASS)
+        # The CUTLASS kernels are compiled device-only into a fatbin that is embedded and launched with the driver API:
+        # MSVC cannot compile the host launch stub of kernels with 128-byte aligned Params (C2719).
+        if (NOT EXISTS "${GGML_CUDA_CUTLASS_DIR}/include/cutlass/cutlass.h")
+            message(FATAL_ERROR "GGML_CUDA_CUTLASS: set GGML_CUDA_CUTLASS_DIR to a CUTLASS checkout")
+        endif()
+        if (GGML_CUDA_NO_VMM)
+            message(FATAL_ERROR "GGML_CUDA_CUTLASS needs the CUDA driver library (GGML_CUDA_NO_VMM=OFF)")
+        endif()
+        set(GGML_CUTLASS_CUBIN   ${CMAKE_CURRENT_BINARY_DIR}/ggml-cutlass-nvfp4.fatbin)
+        set(GGML_CUTLASS_CUBIN_C ${CMAKE_CURRENT_BINARY_DIR}/ggml-cutlass-nvfp4-cubin.c)
+        set(GGML_CUTLASS_HOST_FLAGS "")
+        if (MSVC)
+            set(GGML_CUTLASS_HOST_FLAGS -Xcompiler=/Zc:__cplusplus -Xcompiler=/Zc:preprocessor -Xcompiler=/bigobj)
+        endif()
+        add_custom_command(
+            OUTPUT  ${GGML_CUTLASS_CUBIN}
+            COMMAND ${CMAKE_CUDA_COMPILER} -std=c++17 -O3 -fatbin -gencode=arch=compute_120a,code=sm_120a -gencode=arch=compute_121a,code=sm_121a
+                    --expt-relaxed-constexpr ${GGML_CUTLASS_HOST_FLAGS}
+                    -I${GGML_CUDA_CUTLASS_DIR}/include -o ${GGML_CUTLASS_CUBIN} ${CMAKE_CURRENT_SOURCE_DIR}/cutlass/nvfp4-gemm-kernels.cu
+            DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cutlass/nvfp4-gemm-kernels.cu ${CMAKE_CURRENT_SOURCE_DIR}/cutlass/nvfp4-gemm-types.cuh
+            COMMENT "Building the CUTLASS NVFP4 kernels (sm_120a, sm_121a)"
+            VERBATIM)
+        add_custom_command(
+            OUTPUT  ${GGML_CUTLASS_CUBIN_C}
+            COMMAND ${CMAKE_COMMAND} -DIN=${GGML_CUTLASS_CUBIN} -DOUT=${GGML_CUTLASS_CUBIN_C} -DNAME=ggml_cuda_cutlass_nvfp4_cubin
+                    -P ${CMAKE_CURRENT_SOURCE_DIR}/cutlass/embed.cmake
+            DEPENDS ${GGML_CUTLASS_CUBIN} ${CMAKE_CURRENT_SOURCE_DIR}/cutlass/embed.cmake
+            VERBATIM)
+        target_sources(ggml-cuda PRIVATE ${GGML_CUTLASS_CUBIN_C})
+        target_compile_definitions(ggml-cuda PRIVATE GGML_CUDA_CUTLASS)
+        set_source_files_properties(cutlass-nvfp4.cu PROPERTIES
+            INCLUDE_DIRECTORIES "${GGML_CUDA_CUTLASS_DIR}/include;${GGML_CUDA_CUTLASS_DIR}/tools/util/include"
+            COMPILE_OPTIONS "${GGML_CUTLASS_HOST_FLAGS}")
+    endif()
+
     if (GGML_CUDA_GRAPHS)
         add_compile_definitions(GGML_CUDA_USE_GRAPHS)
     endif()

@@ -2,8 +2,10 @@
 #include "mmq.cuh"
 #include "quantize.cuh"
 #include "mmid.cuh"
+#include "nvfp4-split.cuh"
 
 #include <cstdint>
+#include <optional>
 
 static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, const mmq_args & args, cudaStream_t stream, const ggml_prec prec_src1) {
     switch (args.type_x) {
@@ -79,6 +81,11 @@ static void ggml_cuda_mul_mat_q_switch_type(ggml_backend_cuda_context & ctx, con
             mul_mat_q_case<GGML_TYPE_MXFP4, GGML_PREC_Q8>(ctx, args, stream);
             break;
         case GGML_TYPE_NVFP4:
+            if (args.fusion.x_sf) {
+                GGML_ASSERT(prec_src1 == GGML_PREC_Q4);
+                mul_mat_q_case<GGML_TYPE_NVFP4, GGML_PREC_Q4, true>(ctx, args, stream);
+                break;
+            }
             if (prec_src1 == GGML_PREC_Q4) {
                 mul_mat_q_case<GGML_TYPE_NVFP4, GGML_PREC_Q4>(ctx, args, stream);
                 break;
@@ -196,6 +203,35 @@ void ggml_cuda_mul_mat_q(
             GGML_ASSERT(!fusion->gate_scale && fusion->x_scale);
         }
         fusion_device.x_scale = fusion->x_scale ? fusion->x_scale->data : nullptr;
+    }
+
+    // split NVFP4 weights: the W4A4 MUL_MAT reads them directly, other cases read a temporary block_nvfp4 copy
+    const bool split_x    = ggml_cuda_nvfp4_split_any(src0);
+    const bool split_gate = gate && ggml_cuda_nvfp4_split_any(gate);
+    if (split_x || split_gate) {
+        const int       cc_split   = ggml_cuda_info().devices[ggml_cuda_get_device()].cc;
+        const ggml_prec prec_split = ggml_cuda_mmq_get_prec_src1(src0->type, fusion ? fusion->prec_src1 : ggml_prec_get_src(dst, 1), cc_split);
+        const bool native = split_x && (!gate || split_gate) && !ids && prec_split == GGML_PREC_Q4 &&
+            ggml_cuda_nvfp4_split_sf(src0) && (!split_gate || ggml_cuda_nvfp4_split_sf(gate)) && !ggml_cuda_mmq_needs_fallback(src0->ne[1]);
+        if (!native) {
+            std::optional<ggml_cuda_nvfp4_split_unpacked> u_x;
+            std::optional<ggml_cuda_nvfp4_split_unpacked> u_gate;
+            ggml_cuda_mm_fusion_args_host fusion_u;
+            if (split_x) {
+                u_x.emplace(ctx, src0);
+            }
+            if (fusion) {
+                fusion_u = *fusion;
+                if (split_gate) {
+                    u_gate.emplace(ctx, gate);
+                    fusion_u.gate = u_gate->get();
+                }
+            }
+            ggml_cuda_mul_mat_q(ctx, split_x ? u_x->get() : src0, src1, ids, dst, fusion ? &fusion_u : nullptr);
+            return;
+        }
+        fusion_device.x_sf    = ggml_cuda_nvfp4_split_sf(src0);
+        fusion_device.gate_sf = split_gate ? ggml_cuda_nvfp4_split_sf(gate) : nullptr;
     }
 
     GGML_TENSOR_BINARY_OP_LOCALS;

@@ -1818,3 +1818,64 @@ template <ggml_type type, int J, bool fallback, bool has_fusion> static __device
         x_u32_scale[i*sram_stride] = get_int_b4(bxi->d, 0);
     }
 }
+
+// ggml_cuda_mmq_load_tiles_nvfp4_nvfp4 for the split NVFP4 layout: qs rows in x/x_gate, swizzled scales in x_sf/gate_sf.
+// row0: first weight row of the tile, kb0: first 64-value block.
+template <ggml_type type, int J, bool fallback, bool has_fusion> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_nvfp4_split(
+        const char * __restrict__ x, const char * __restrict__ x_gate, const char * __restrict__ x_sf, const char * __restrict__ gate_sf,
+        int * __restrict__ x_tile, const int row0, const int kb0, const int i_max, const int stride) {
+    constexpr int warp_size       = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps          = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q4) / warp_size;
+    constexpr int I               = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q4);
+    constexpr int iter_k          = ggml_cuda_mmq_get_K_vram(type, J, fallback, GGML_PREC_Q4);
+    constexpr int threads_per_row = iter_k / QK_NVFP4; // each thread processes 1 block
+    constexpr int rows_per_warp   = warp_size / threads_per_row;
+    constexpr int sram_stride     = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q4);
+
+    uint32_t * x_u32 = (uint32_t *) x_tile;
+
+    const int txi = threadIdx.x;
+    const int kbx = txi % threads_per_row;
+    const int row_in_warp = txi / threads_per_row;
+    const int kb = kb0 + kbx;
+
+    uint32_t * x_u32_scale = x_u32 + 64 + kbx;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += rows_per_warp * nwarps) {
+        int i = i0 + threadIdx.y * rows_per_warp + row_in_warp;
+
+        if constexpr (fallback) {
+            i = min(i, i_max);
+        }
+
+        const char * xd = x;
+        const char * xs = x_sf;
+        int r = i;
+        if constexpr (has_fusion) {
+            constexpr int R = GGML_CUDA_MMQ_FUSION_ROWS;
+            if ((i / R) % 2 != 0) {
+                xd = x_gate;
+                xs = gate_sf;
+            }
+            r = (i / (2*R))*R + i % R;
+        }
+        const int64_t row = row0 + r;
+
+        // a K tail shorter than the tile: past the row end the scale reads would leave the tensor, use zero scales
+        uint4 q0 = make_uint4(0, 0, 0, 0);
+        uint4 q1 = make_uint4(0, 0, 0, 0);
+        uint32_t sc = 0;
+        if (kb < stride) {
+            const uint4 * src_qs = (const uint4 *) (xd + (row*stride + kb)*(QK_NVFP4/2));
+            q0 = src_qs[0];
+            q1 = src_qs[1];
+            sc = *(const uint32_t *) (xs + ggml_cuda_nvfp4_split_sf_row(row, (int64_t) stride*QK_NVFP4) + (int64_t) kb*GGML_CUDA_NVFP4_SPLIT_SF_KB);
+        }
+        uint32_t * dst = x_u32 + i*sram_stride + 8*kbx;
+        dst[0] = q0.x; dst[1] = q0.y; dst[2] = q0.z; dst[3] = q0.w;
+        dst[4] = q1.x; dst[5] = q1.y; dst[6] = q1.z; dst[7] = q1.w;
+
+        x_u32_scale[i*sram_stride] = sc;
+    }
+}

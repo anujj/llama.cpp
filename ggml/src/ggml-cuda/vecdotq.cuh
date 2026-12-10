@@ -360,6 +360,35 @@ static __device__ __forceinline__ float vec_dot_nvfp4_q8_1(
 
     return sum;
 }
+
+// vec_dot_nvfp4_q8_1 for the split NVFP4 layout: qs = the 32 qs bytes of the block, sc = its 4 scales
+static __device__ __forceinline__ float vec_dot_nvfp4_split_q8_1(
+        const uint8_t * __restrict__ qs, const uint8_t * __restrict__ sc, const block_q8_1 * __restrict__ bq8_1, const int32_t iqs) {
+    static_assert(VDR_NVFP4_Q8_1_MMVQ == 4, "the split layout loads 4 ints of qs at once");
+    const int4     q  = *(const int4 *) (qs + 4*iqs);
+    const uint32_t s2 = *(const uint16_t *) (sc + iqs/2);
+    const int      qv[4] = {q.x, q.y, q.z, q.w};
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < VDR_NVFP4_Q8_1_MMVQ/2; i++) {
+        const int32_t is = iqs/2 + i;
+        const int2 v0 = get_int_from_table_16(qv[2*i + 0], kvalues_mxfp4);
+        const int2 v1 = get_int_from_table_16(qv[2*i + 1], kvalues_mxfp4);
+        const block_q8_1 * bq8 = bq8_1 + (is >> 1);
+        const int32_t i8 = ((is & 1) << 2);
+
+        int sumi = ggml_cuda_dp4a(v0.x, get_int_b4(bq8->qs, i8 + 0), 0);
+        sumi = ggml_cuda_dp4a(v0.y, get_int_b4(bq8->qs, i8 + 2), sumi);
+        sumi = ggml_cuda_dp4a(v1.x, get_int_b4(bq8->qs, i8 + 1), sumi);
+        sumi = ggml_cuda_dp4a(v1.y, get_int_b4(bq8->qs, i8 + 3), sumi);
+
+        const float d = ggml_cuda_ue4m3_to_fp32((uint8_t) (s2 >> (8*i))) * __low2float(bq8->ds);
+        sum += d * float(sumi);
+    }
+
+    return sum;
+}
 #define VDR_Q2_K_Q8_1_MMVQ 2
 #define VDR_Q2_K_Q8_1_MMQ  4
 

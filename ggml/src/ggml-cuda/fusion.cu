@@ -1,6 +1,7 @@
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
+#include "cutlass-nvfp4.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
@@ -9,6 +10,7 @@
 #include "mmq-few.cuh"
 #include "mmvf.cuh"
 #include "mmvq.cuh"
+#include "nvfp4-split.cuh"
 #include "moe-weighted-reduction.cuh"
 #include "norm.cuh"
 #include "rope.cuh"
@@ -1952,9 +1954,69 @@ static int ggml_cuda_try_fuse_inkling2(ggml_backend_cuda_context * cuda_ctx, ggm
     }
 }
 
+// FFN gate/up MUL_MATs (either order), SwiGLU, down MUL_MAT with split NVFP4 weights: CUTLASS GEMMs, SwiGLU fused into the quantization
+static int ggml_cuda_try_fuse_cutlass_ffn(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    static const bool disabled = getenv("GGML_CUDA_CUTLASS_FFN") != nullptr && atoi(getenv("GGML_CUDA_CUTLASS_FFN")) == 0;
+    if (disabled || !ggml_cuda_nvfp4_split_enabled(cuda_ctx->device) || i + 3 >= cgraph->n_nodes) {
+        return 0;
+    }
+    ggml_tensor * glu  = cgraph->nodes[i + 2];
+    ggml_tensor * down = cgraph->nodes[i + 3];
+    if (ggml_cuda_cutlass_debug() && cgraph->nodes[i]->op == GGML_OP_MUL_MAT && cgraph->nodes[i]->src[0]->type == GGML_TYPE_NVFP4) {
+        GGML_LOG_INFO("%s: %s %s(%s) -> %s %s -> %s %s -> %s %s\n", __func__, ggml_op_name(cgraph->nodes[i]->op), cgraph->nodes[i]->name,
+            cgraph->nodes[i]->src[0]->name, ggml_op_name(cgraph->nodes[i + 1]->op), cgraph->nodes[i + 1]->name,
+            ggml_op_name(glu->op), glu->name, ggml_op_name(down->op), down->name);
+    }
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || cgraph->nodes[i + 1]->op != GGML_OP_MUL_MAT || glu->op != GGML_OP_GLU ||
+            down->op != GGML_OP_MUL_MAT || ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || ggml_get_op_params_i32(glu, 1) != 0 ||
+            down->src[1] != glu) {
+        return 0;
+    }
+    ggml_tensor * gate = glu->src[0];
+    ggml_tensor * up   = glu->src[1];
+    if (!((gate == cgraph->nodes[i] && up == cgraph->nodes[i + 1]) || (gate == cgraph->nodes[i + 1] && up == cgraph->nodes[i])) ||
+            gate->src[1] != up->src[1] || !ggml_are_same_shape(gate, up) || !ggml_are_same_shape(gate, glu)) {
+        if (ggml_cuda_cutlass_debug()) {
+            GGML_LOG_INFO("%s: %s gate/up mismatch\n", __func__, down->name);
+        }
+        return 0;
+    }
+    const ggml_tensor * scales[3] = { ggml_get_src_scale(gate, 0), ggml_get_src_scale(up, 0), ggml_get_src_scale(down, 0) };
+    for (const ggml_tensor * s : scales) {
+        if (s && (s->type != GGML_TYPE_F32 || ggml_nelements(s) != 1)) {
+            return 0;
+        }
+    }
+    if (!ggml_cuda_cutlass_prec_ok(gate) || !ggml_cuda_cutlass_prec_ok(up) || !ggml_cuda_cutlass_prec_ok(down) ||
+            !ggml_cuda_cutlass_supports_ffn(gate->src[0], up->src[0], down->src[0], gate->src[1], down)) {
+        if (ggml_cuda_cutlass_debug()) {
+            GGML_LOG_INFO("%s: %s prec %d %d %d supports %d\n", __func__, down->name, ggml_cuda_cutlass_prec_ok(gate), ggml_cuda_cutlass_prec_ok(up),
+                ggml_cuda_cutlass_prec_ok(down), ggml_cuda_cutlass_supports_ffn(gate->src[0], up->src[0], down->src[0], gate->src[1], down));
+        }
+        return 0;
+    }
+    const int  out_node = i + 3;
+    const bool can_fuse = ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_MUL_MAT, GGML_OP_GLU, GGML_OP_MUL_MAT }, { i + 3 });
+    // the fused op reads x only in its first kernel and writes dst only in its last, so dst may overlap x and the intermediates
+    const bool mem_ok   = can_fuse;
+    GGML_UNUSED(out_node);
+    if (ggml_cuda_cutlass_debug()) {
+        GGML_LOG_INFO("%s: %s can_fuse %d mem_ok %d\n", __func__, down->name, can_fuse, mem_ok);
+    }
+    if (!can_fuse || !mem_ok) {
+        return 0;
+    }
+    ggml_cuda_cutlass_ffn(*cuda_ctx, gate->src[0], up->src[0], down->src[0], scales[0], scales[1], scales[2], gate->src[1], down);
+    return 3;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
+        return n;
+    }
+
+    if (int n = ggml_cuda_try_fuse_cutlass_ffn(cuda_ctx, cgraph, i)) {
         return n;
     }
 
