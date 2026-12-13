@@ -1610,6 +1610,80 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 
 // ---------------------------------------------------------------------------------------------
 
+// MXFP6 E2M3: the 6-bit codes become int8 (E2M3 times 8, exact), the scale E8M0 / 8, so the Q8_0 vec_dot reads them.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp6_e2m3(
+        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    GGML_UNUSED(x_gate);
+
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback, GGML_PREC_Q8);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback, GGML_PREC_Q8);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_MXFP6_E2M3, I);
+    int   * x_qs = (int   *)  x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+
+    // each thread decodes 8 values (6 bytes) of one block into 2 ints
+    constexpr int threads_per_row = MMQ_ITER_K / 8;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int txi = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
+    const int kbx = txi / 4; // block in the row of the tile
+    const int kq  = txi % 4; // 8 values in the block
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nrows*nwarps) {
+        int i = i0 + (nrows == 1 ? threadIdx.y : threadIdx.y*nrows + threadIdx.x/threads_per_row);
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_mxfp6_e2m3 * bxi = (const block_mxfp6_e2m3 *) x + kbx0 + i*stride + kbx;
+
+        // bytewise: 25-byte blocks have no alignment
+        const uint8_t * q = bxi->qs + 6*kq;
+        const uint32_t p0 = q[0] | (q[1] << 8) | (q[2] << 16);
+        const uint32_t p1 = q[3] | (q[4] << 8) | (q[5] << 16);
+        const int k0 = kbx*(MMQ_TILE_NE_K*2/(MMQ_ITER_K/QK_MXFP6)) + 2*kq;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_qs[i*sram_stride + k0 + 0] = ggml_cuda_mxfp6_e2m3_to_i8x4(p0);
+        x_qs[i*sram_stride + k0 + 1] = ggml_cuda_mxfp6_e2m3_to_i8x4(p1);
+#else
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 0] = ggml_cuda_mxfp6_e2m3_to_i8x4(p0);
+        x_qs[i*(2*MMQ_TILE_NE_K + 1) + k0 + 1] = ggml_cuda_mxfp6_e2m3_to_i8x4(p1);
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+
+    constexpr int blocks_per_tile_x_row = MMQ_ITER_K / QK_MXFP6;
+    constexpr int rows_per_warp = warp_size / blocks_per_tile_x_row;
+    const int kbxd = threadIdx.x % blocks_per_tile_x_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * rows_per_warp) {
+        int i = i0 + threadIdx.y * rows_per_warp + threadIdx.x / blocks_per_tile_x_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_mxfp6_e2m3 * bxi = (const block_mxfp6_e2m3 *) x + kbx0 + i*stride + kbxd;
+        const float d = ggml_cuda_e8m0_to_fp32(bxi->e) * 0.125f;
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_df[i*sram_stride                                + kbxd] = d;
+#else
+        x_df[i*(2*MMQ_TILE_NE_K/QI8_0) + i/(QI8_0/2) + kbxd] = d;
+#endif // defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    }
+}
+
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp4(
         const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     GGML_UNUSED(x_gate);

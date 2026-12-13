@@ -328,6 +328,34 @@ static __device__ __forceinline__ float vec_dot_mxfp4_q8_1(
     return d * sumi;
 }
 
+#define VDR_MXFP6_Q8_1_MMVQ 4
+#define VDR_MXFP6_Q8_1_MMQ  8
+
+// 16 values (iqs 0 or 4: the first or second half of the block) against 4 ints of q8_1
+static __device__ __forceinline__ float vec_dot_mxfp6_e2m3_q8_1(
+    const void * __restrict__ vbq, const block_q8_1 * __restrict__ bq8_1, const int & kbx, const int & iqs) {
+
+    const block_mxfp6_e2m3 * bq6 = (const block_mxfp6_e2m3 *) vbq + kbx;
+
+    // 12 bytes of 6-bit codes, read bytewise since 25-byte blocks have no alignment
+    const uint8_t * q = bq6->qs + 3*iqs;
+    const uint32_t w0 = get_int_b1(q, 0);
+    const uint32_t w1 = get_int_b1(q, 1);
+    const uint32_t w2 = get_int_b1(q, 2);
+
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+
+    int sumi = 0;
+    sumi = ggml_cuda_dp4a(ggml_cuda_mxfp6_e2m3_to_i8x4(w0),                    q8[0], sumi);
+    sumi = ggml_cuda_dp4a(ggml_cuda_mxfp6_e2m3_to_i8x4((w0 >> 24) | (w1 << 8)),  q8[1], sumi);
+    sumi = ggml_cuda_dp4a(ggml_cuda_mxfp6_e2m3_to_i8x4((w1 >> 16) | (w2 << 16)), q8[2], sumi);
+    sumi = ggml_cuda_dp4a(ggml_cuda_mxfp6_e2m3_to_i8x4(w2 >> 8),                 q8[3], sumi);
+
+    // the int8 values are the E2M3 values times 8
+    const float d = ggml_cuda_e8m0_to_fp32(bq6->e) * 0.125f * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
 #define VDR_NVFP4_Q8_1_MMVQ 4
 #define VDR_NVFP4_Q8_1_MMQ  8
 

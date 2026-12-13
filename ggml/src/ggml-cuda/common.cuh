@@ -976,6 +976,32 @@ static __device__ __forceinline__ float ggml_cuda_e8m0_to_fp32(uint8_t x) {
 #endif // CUDART_VERSION >= 12050
 }
 
+// 0xFF in every byte of x whose bit 7 is set, 0x00 in the others
+static __device__ __forceinline__ uint32_t ggml_cuda_byte_msb_mask(const uint32_t x) {
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    uint32_t r;
+    asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(r) : "r"(x)); // byte n = sign of byte n
+    return r;
+#else
+    return ((x >> 7) & 0x01010101u) * 0xFFu;
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
+// MXFP6 E2M3: 4 codes in the low 24 bits of p (code i in bits [6i, 6i+6), the little-endian 6-bit stream of
+// block_mxfp6_e2m3) -> the 4 values times 8 as int8 (exact, in [-60, 60]), code i in byte i.
+static __device__ __forceinline__ int ggml_cuda_mxfp6_e2m3_to_i8x4(const uint32_t p) {
+    uint32_t c = p & 0x0000003Fu;
+    c |= (p << 2) & 0x00003F00u;
+    c |= (p << 4) & 0x003F0000u;
+    c |= (p << 6) & 0x3F000000u;
+    // magnitude from the 5 low bits u (exponent and mantissa): u for u < 16, 2u - 16 for 16 <= u < 24, 4u - 64 above
+    const uint32_t ge16 = ggml_cuda_byte_msb_mask(c << 3);              // bit 4
+    const uint32_t ge24 = ggml_cuda_byte_msb_mask((c << 3) & (c << 4)); // bits 4 and 3
+    const uint32_t neg  = ggml_cuda_byte_msb_mask(c << 2);              // bit 5, the sign
+    const uint32_t mag  = (c & 0x1F1F1F1Fu) + (c & ge16 & 0x0F0F0F0Fu) + 2u*(c & ge24 & 0x07070707u);
+    return __vsub4(mag ^ neg, neg); // bytewise -mag where the sign is set
+}
+
 static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {
 #if defined(GGML_USE_HIP) && defined(CDNA3) && defined(FP8_AVAILABLE)
     // ROCm does not support fp8 in software on devices with fp8 hardware,
@@ -1241,6 +1267,14 @@ struct ggml_cuda_type_traits<GGML_TYPE_MXFP4> {
     static constexpr int qr = QR_MXFP4;
     static constexpr int qi = QI_MXFP4;
     static constexpr int bs = sizeof(block_mxfp4);
+};
+
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_MXFP6_E2M3> {
+    static constexpr int qk = QK_MXFP6;
+    static constexpr int qr = QR_MXFP6;
+    static constexpr int qi = QI_MXFP6;
+    static constexpr int bs = sizeof(block_mxfp6_e2m3);
 };
 
 template<>
