@@ -356,6 +356,31 @@ static __device__ __forceinline__ float vec_dot_mxfp6_e2m3_q8_1(
     return d * sumi;
 }
 
+// The same for the split layout of the CUDA weight-layout buffer type (weight-layout.cuh): the values of a row
+// (row_blk blocks from vx, nbpr blocks) come first, aligned, then the E8M0 scales of the row.
+static __device__ __forceinline__ float vec_dot_mxfp6_e2m3_split_q8_1(
+    const void * __restrict__ vx, const block_q8_1 * __restrict__ bq8_1, const int & row_blk, const int & nbpr, const int & kbx, const int & iqs) {
+
+    const uint8_t * row = (const uint8_t *) vx + (size_t) row_blk*sizeof(block_mxfp6_e2m3);
+
+    // 12 bytes of codes at a 4-byte aligned offset
+    const int * q = (const int *) (row + kbx*(QK_MXFP6*3/4) + 3*iqs);
+    const uint32_t w0 = q[0];
+    const uint32_t w1 = q[1];
+    const uint32_t w2 = q[2];
+
+    const int * q8 = (const int *) bq8_1->qs + iqs;
+
+    int sumi = 0;
+    sumi = ggml_cuda_dp4a(ggml_cuda_mxfp6_e2m3_to_i8x4(w0),                    q8[0], sumi);
+    sumi = ggml_cuda_dp4a(ggml_cuda_mxfp6_e2m3_to_i8x4((w0 >> 24) | (w1 << 8)),  q8[1], sumi);
+    sumi = ggml_cuda_dp4a(ggml_cuda_mxfp6_e2m3_to_i8x4((w1 >> 16) | (w2 << 16)), q8[2], sumi);
+    sumi = ggml_cuda_dp4a(ggml_cuda_mxfp6_e2m3_to_i8x4(w2 >> 8),                 q8[3], sumi);
+
+    const float d = ggml_cuda_e8m0_to_fp32(row[nbpr*(QK_MXFP6*3/4) + kbx]) * 0.125f * __low2float(bq8_1->ds);
+    return d * sumi;
+}
+
 #define VDR_NVFP4_Q8_1_MMVQ 4
 #define VDR_NVFP4_Q8_1_MMQ  8
 

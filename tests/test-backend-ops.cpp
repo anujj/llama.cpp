@@ -1225,6 +1225,59 @@ static bool op_filter_entry_matches(std::string_view entry, std::string_view op_
     return std::regex_search(op_name.data(), op_name.data() + op_name.size(), re);
 }
 
+// GGML_TEST_WEIGHT_BUFT=extra: the weights of the mat-mul tests go to the first extra buffer type of the device
+// (e.g. the CUDA weight-layout buffer), where every op that reads them supports that buffer type
+static bool test_weight_buft_extra() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_TEST_WEIGHT_BUFT");
+        return env != nullptr && strcmp(env, "extra") == 0;
+    }();
+    return enabled;
+}
+
+static ggml_backend_buffer_type_t test_weight_buft(ggml_backend_t backend, ggml_context * ctx, ggml_context * ctx_weights) {
+    if (!test_weight_buft_extra() || ctx_weights == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+    ggml_backend_reg_t reg = dev ? ggml_backend_dev_backend_reg(dev) : nullptr;
+    auto get_extra_bufts = reg ? (ggml_backend_dev_get_extra_bufts_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_dev_get_extra_bufts") : nullptr;
+    ggml_backend_buffer_type_t * extra = get_extra_bufts ? get_extra_bufts(dev) : nullptr;
+    if (extra == nullptr || *extra == nullptr) {
+        return nullptr;
+    }
+    ggml_backend_buffer_type_t buft = *extra;
+
+    std::set<const ggml_tensor *> weights;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx_weights); t != NULL; t = ggml_get_next_tensor(ctx_weights, t)) {
+        weights.insert(t);
+    }
+    ggml_backend_buffer_t dummy = ggml_backend_buft_alloc_buffer(buft, 0);
+    bool supported = true;
+    for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL && supported; t = ggml_get_next_tensor(ctx, t)) {
+        if (t->op == GGML_OP_NONE) {
+            continue;
+        }
+        std::vector<std::pair<ggml_tensor *, ggml_backend_buffer_t>> saved;
+        for (int i = 0; i < GGML_MAX_SRC; i++) {
+            ggml_tensor * src = t->src[i];
+            if (src != nullptr && weights.count(src->view_src ? src->view_src : src)) {
+                saved.push_back({src, src->buffer});
+                src->buffer = dummy;
+            }
+        }
+        if (!saved.empty()) {
+            supported = ggml_backend_supports_op(backend, t);
+        }
+        // in reverse: a tensor can be more than one source of t
+        for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+            it->first->buffer = it->second;
+        }
+    }
+    ggml_backend_buffer_free(dummy);
+    return supported ? buft : nullptr;
+}
+
 struct test_case {
     virtual ~test_case() {}
 
@@ -1493,7 +1546,9 @@ struct test_case {
 
         ggml_backend_buffer_ptr buf_weights(nullptr);
         if (ctx_weights) {
-            buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend1));
+            ggml_backend_buffer_type_t buft_weights = test_weight_buft(backend1, ctx.get(), ctx_weights.get());
+            buf_weights.reset(buft_weights ? ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights.get(), buft_weights)
+                                           : ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend1));
             if (buf_weights == NULL) {
                 printf("failed to allocate weight tensors [%s] ", ggml_backend_name(backend1));
                 return test_status_t::FAIL;
@@ -1521,6 +1576,24 @@ struct test_case {
         initialize_tensors(ctx.get());
         if (ctx_weights) {
             initialize_tensors(ctx_weights.get());
+        }
+
+        // weights in an extra buffer type (which may store them in another layout) must read back as they were written
+        if (buf_weights && test_weight_buft_extra()) {
+            for (ggml_tensor * t = ggml_get_first_tensor(ctx_weights.get()); t != NULL; t = ggml_get_next_tensor(ctx_weights.get(), t)) {
+                if (t->view_src != nullptr || t->buffer == nullptr) {
+                    continue;
+                }
+                std::vector<uint8_t> d0(ggml_nbytes(t));
+                std::vector<uint8_t> d1(ggml_nbytes(t));
+                ggml_backend_tensor_get(t, d0.data(), 0, d0.size());
+                ggml_backend_tensor_set(t, d0.data(), 0, d0.size());
+                ggml_backend_tensor_get(t, d1.data(), 0, d1.size());
+                if (d0 != d1) {
+                    printf("weight %s does not read back as written [%s] ", t->name, ggml_backend_buffer_name(t->buffer));
+                    return test_status_t::FAIL;
+                }
+            }
         }
 
         // compare
@@ -7012,8 +7085,13 @@ struct test_mul_mat : public test_case {
             int64_t k_v = 0, uint32_t o = 1, bool src_overlap = false, int64_t m_v = 0, int64_t pad = 0, size_t offset_a = 0, bool weights = false, int scale_gran = 0, bool scale_view = false)
         : type_a(type_a), type_b(type_b), m(m), n(n), k(k), bs(bs), nr(nr), per(per), k_v(k_v), o(o), src_overlap(src_overlap), m_v(m_v), pad(pad), offset_a(offset_a), weights(weights), scale_gran(scale_gran), scale_view(scale_view) {}
 
+    // a is a weight unless it is a view of the same tensor as b
+    bool a_is_weight() const {
+        return weights || (test_weight_buft_extra() && !src_overlap);
+    }
+
     bool use_weight_context() override {
-        return weights;
+        return a_is_weight();
     }
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -7021,7 +7099,7 @@ struct test_mul_mat : public test_case {
     }
 
     ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
-        ggml_context * ctx_a = weights ? ctx_weights : ctx;
+        ggml_context * ctx_a = a_is_weight() ? ctx_weights : ctx;
         GGML_ASSERT(ctx_a);
 
         // C^T = A * B^T: (k, m) * (k, n) => (m, n)
@@ -7398,9 +7476,25 @@ struct test_mul_mat_id : public test_case {
             GGML_ASSERT(m_v == 0 || m_v > m);
         }
 
+    bool use_weight_context() override {
+        return test_weight_buft_extra();
+    }
+
+    // the weights context of the graph being built, for the subclasses that override build_graph(ctx)
+    ggml_context * ctx_weights_cur = nullptr;
+
+    ggml_tensor * build_graph(ggml_context * ctx, ggml_context * ctx_weights) override {
+        ctx_weights_cur = ctx_weights;
+        ggml_tensor * out = build_graph(ctx);
+        ctx_weights_cur = nullptr;
+        return out;
+    }
+
     ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_context * ctx_as = test_weight_buft_extra() && ctx_weights_cur ? ctx_weights_cur : ctx;
+
         // C^T = A * B^T: (k, m) * (k, n) => (m, n)
-        ggml_tensor * as = ggml_new_tensor_3d(ctx, type_a, k, m_v == 0 ? m : m_v, n_mats);
+        ggml_tensor * as = ggml_new_tensor_3d(ctx_as, type_a, k, m_v == 0 ? m : m_v, n_mats);
         if (m_v != 0) {
             as = ggml_view_3d(ctx, as, k, m, n_mats, as->nb[1], as->nb[2], 0);
         }
@@ -7455,11 +7549,16 @@ struct test_mul_mat_id : public test_case {
         }
         if (scale_gran == 3) {
             // skipped slots stay zero with an infinite scale, positive inputs keep the other slots at +inf
+            // ("as" is in the weights context with GGML_TEST_WEIGHT_BUFT=extra, so look up each tensor in this context)
             for (const char * name : {"as", "b"}) {
-                init_tensor_uniform(ggml_get_tensor(ctx, name), 0.1f, 1.0f);
+                if (ggml_tensor * t = ggml_get_tensor(ctx, name)) {
+                    init_tensor_uniform(t, 0.1f, 1.0f);
+                }
             }
-            const float inf = INFINITY;
-            ggml_backend_tensor_set(ggml_get_tensor(ctx, "s"), &inf, 0, sizeof(float));
+            if (ggml_tensor * s = ggml_get_tensor(ctx, "s")) {
+                const float inf = INFINITY;
+                ggml_backend_tensor_set(s, &inf, 0, sizeof(float));
+            }
         }
     }
 
@@ -7500,7 +7599,10 @@ struct test_mul_mat_id_wide_range : public test_mul_mat_id {
     std::string vars() override { return test_mul_mat_id::vars() + ",wide_range=1"; }
     void initialize_tensors(ggml_context * ctx) override {
         test_mul_mat_id::initialize_tensors(ctx);
-        init_tensor_uniform(ggml_get_tensor(ctx, "as"), -1e5f, 1e5f);
+        // "as" is in the weights context with GGML_TEST_WEIGHT_BUFT=extra
+        if (ggml_tensor * as = ggml_get_tensor(ctx, "as")) {
+            init_tensor_uniform(as, -1e5f, 1e5f);
+        }
     }
 };
 

@@ -1611,9 +1611,13 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
 // ---------------------------------------------------------------------------------------------
 
 // MXFP6 E2M3: the 6-bit codes become int8 (E2M3 times 8, exact), the scale E8M0 / 8, so the Q8_0 vec_dot reads them.
+// x_gate == x marks src0 in the split layout of the weight-layout buffer type (weight-layout.cuh): each row has the
+// values of its blocks, then their scales. kbx0 - kbx0 % stride is then the first block of row 0 of the tile.
 template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_mxfp6_e2m3(
-        const char * __restrict__ x, const char * __restrict__ x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
-    GGML_UNUSED(x_gate);
+        const char * x, const char * x_gate, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    const bool split  = x_gate != nullptr;
+    const int  c0     = split ? kbx0 % stride : 0; // block of the tile start in its row
+    const int  r0_blk = kbx0 - c0;
 
     constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
     constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback, GGML_PREC_Q8) / warp_size;
@@ -1644,12 +1648,23 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_mxfp6_e2m3 * bxi = (const block_mxfp6_e2m3 *) x + kbx0 + i*stride + kbx;
-
-        // bytewise: 25-byte blocks have no alignment
-        const uint8_t * q = bxi->qs + 6*kq;
-        const uint32_t p0 = q[0] | (q[1] << 8) | (q[2] << 16);
-        const uint32_t p1 = q[3] | (q[4] << 8) | (q[5] << 16);
+        uint32_t p0;
+        uint32_t p1;
+        if (split) {
+            // 2-byte aligned: the rows are 16-byte aligned, the values of a block 24 bytes
+            const uint8_t  * row = (const uint8_t *) x + (int64_t) (r0_blk + i*stride)*sizeof(block_mxfp6_e2m3);
+            const uint16_t * q   = (const uint16_t *) (row + (c0 + kbx)*(QK_MXFP6*3/4) + 6*kq);
+            const uint32_t   w0  = q[0] | (q[1] << 16);
+            const uint32_t   w1  = q[2];
+            p0 = w0 & 0x00FFFFFFu;
+            p1 = (w0 >> 24) | (w1 << 8);
+        } else {
+            // bytewise: 25-byte blocks have no alignment
+            const block_mxfp6_e2m3 * bxi = (const block_mxfp6_e2m3 *) x + kbx0 + i*stride + kbx;
+            const uint8_t * q = bxi->qs + 6*kq;
+            p0 = q[0] | (q[1] << 8) | (q[2] << 16);
+            p1 = q[3] | (q[4] << 8) | (q[5] << 16);
+        }
         const int k0 = kbx*(MMQ_TILE_NE_K*2/(MMQ_ITER_K/QK_MXFP6)) + 2*kq;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
@@ -1673,8 +1688,14 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             i = min(i, i_max);
         }
 
-        const block_mxfp6_e2m3 * bxi = (const block_mxfp6_e2m3 *) x + kbx0 + i*stride + kbxd;
-        const float d = ggml_cuda_e8m0_to_fp32(bxi->e) * 0.125f;
+        uint8_t e;
+        if (split) {
+            const uint8_t * row = (const uint8_t *) x + (int64_t) (r0_blk + i*stride)*sizeof(block_mxfp6_e2m3);
+            e = row[stride*(QK_MXFP6*3/4) + c0 + kbxd];
+        } else {
+            e = ((const block_mxfp6_e2m3 *) x + kbx0 + i*stride + kbxd)->e;
+        }
+        const float d = ggml_cuda_e8m0_to_fp32(e) * 0.125f;
 
 #if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
         x_df[i*sram_stride                                + kbxd] = d;

@@ -59,6 +59,7 @@
 #include "ggml-cuda/mean.cuh"
 #include "ggml-cuda/tsembd.cuh"
 #include "ggml-cuda/unary.cuh"
+#include "ggml-cuda/weight-layout.cuh"
 #include "ggml-cuda/upscale.cuh"
 #include "ggml-cuda/wkv.cuh"
 #include "ggml-cuda/gla.cuh"
@@ -1029,6 +1030,14 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 
 // cuda buffer
 
+// The weight-layout buffer types (see below), identified by address: function pointers are no identity,
+// the linker may fold functions with identical code.
+static ggml_backend_buffer_type ggml_backend_cuda_wl_buffer_types[GGML_CUDA_MAX_DEVICES];
+
+static bool ggml_backend_buft_is_cuda_wl(ggml_backend_buffer_type_t buft) {
+    return buft >= ggml_backend_cuda_wl_buffer_types && buft < ggml_backend_cuda_wl_buffer_types + GGML_CUDA_MAX_DEVICES;
+}
+
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
@@ -1050,7 +1059,7 @@ static void ggml_backend_cuda_buffer_free_buffer(ggml_backend_buffer_t buffer) {
 }
 
 static bool ggml_backend_buffer_is_cuda(ggml_backend_buffer_t buffer) {
-    return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer;
+    return buffer->iface.free_buffer == ggml_backend_cuda_buffer_free_buffer && !ggml_backend_buft_is_cuda_wl(buffer->buft);
 }
 
 static void * ggml_backend_cuda_buffer_get_base(ggml_backend_buffer_t buffer) {
@@ -1285,7 +1294,7 @@ static const char * ggml_backend_cuda_buffer_type_get_name(ggml_backend_buffer_t
 }
 
 static bool ggml_backend_buft_is_cuda(ggml_backend_buffer_type_t buft) {
-    return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name;
+    return buft->iface.get_name == ggml_backend_cuda_buffer_type_get_name && !ggml_backend_buft_is_cuda_wl(buft);
 }
 
 static ggml_backend_buffer_t ggml_backend_cuda_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
@@ -1367,6 +1376,212 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
     }
 
     return &ggml_backend_cuda_buffer_types[device];
+}
+
+// CUDA weight-layout buffer type: block-scaled weights in the split layout (weight-layout.cuh).
+// Rows are converted in place once all bytes of a tensor are written (in one or more set_tensor calls),
+// and converted back on read, so the GGUF layout is what goes in and comes out.
+
+struct ggml_backend_cuda_wl_buffer_context : ggml_backend_cuda_buffer_context {
+    std::unordered_map<const ggml_tensor *, size_t> written; // bytes of a tensor written so far, for chunked uploads
+
+    ggml_backend_cuda_wl_buffer_context(int device, void * dev_ptr) : ggml_backend_cuda_buffer_context(device, dev_ptr) {
+        name += "_WL";
+    }
+};
+
+static void ggml_backend_cuda_wl_buffer_free_buffer(ggml_backend_buffer_t buffer) {
+    delete (ggml_backend_cuda_wl_buffer_context *) buffer->context;
+}
+
+static bool ggml_backend_buffer_is_cuda_wl(ggml_backend_buffer_t buffer) {
+    return ggml_backend_buft_is_cuda_wl(buffer->buft);
+}
+
+bool ggml_cuda_wl_is_split(const ggml_tensor * t) {
+    const ggml_tensor * base = t->view_src ? t->view_src : t;
+    return base->buffer && ggml_backend_buffer_is_cuda_wl(base->buffer) && ggml_cuda_wl_supported(base->type, base->ne[0]);
+}
+
+// convert all rows of t (not a view) in place on stream
+static void ggml_cuda_wl_convert_tensor(const ggml_tensor * t, bool to_split, cudaStream_t stream) {
+    GGML_ASSERT(t->view_src == nullptr && ggml_is_contiguous(t));
+    const ggml_cuda_wl_desc desc = ggml_cuda_wl_get_desc(t->type);
+    const int64_t nrows = ggml_nrows(t);
+    const int64_t nbpr  = t->ne[0] / desc.qk;
+    const size_t row_size = ggml_row_size(t->type, t->ne[0]);
+    // bounded temporary memory: chunks of rows
+    const int64_t rows_per_chunk = std::max<int64_t>(1, std::min<int64_t>(nrows, (int64_t) ((64ull << 20) / row_size)));
+    void * tmp = nullptr;
+    CUDA_CHECK(cudaMalloc(&tmp, rows_per_chunk*row_size));
+    ggml_cuda_wl_convert_rows(t->type, to_split, t->data, nrows, nbpr, tmp, rows_per_chunk, stream);
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+}
+
+// after a write of [offset, offset + size): convert t once all of it was written
+static void ggml_cuda_wl_tensor_written(ggml_backend_buffer_t buffer, ggml_tensor * tensor, size_t size, cudaStream_t stream) {
+    ggml_backend_cuda_wl_buffer_context * ctx = (ggml_backend_cuda_wl_buffer_context *) buffer->context;
+    if (tensor->view_src != nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0])) {
+        GGML_ASSERT(tensor->view_src == nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0]));
+        return;
+    }
+    size_t & written = ctx->written[tensor];
+    written += size;
+    GGML_ASSERT(written <= ggml_nbytes(tensor));
+    if (written == ggml_nbytes(tensor)) {
+        ctx->written.erase(tensor);
+        ggml_cuda_wl_convert_tensor(tensor, /*to_split =*/ true, stream);
+    }
+}
+
+static void ggml_backend_cuda_wl_buffer_set_tensor(ggml_backend_buffer_t buffer, ggml_tensor * tensor, const void * data, size_t offset, size_t size) {
+    ggml_backend_cuda_wl_buffer_context * ctx = (ggml_backend_cuda_wl_buffer_context *) buffer->context;
+
+    ggml_cuda_set_device(ctx->device);
+    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
+    ggml_cuda_wl_tensor_written(buffer, tensor, size, cudaStreamPerThread);
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+}
+
+// reads go through a temporary copy in the GGUF layout
+static void ggml_cuda_wl_read_tensor(const ggml_tensor * tensor, void * data, size_t offset, size_t size, cudaStream_t stream) {
+    if (tensor->view_src != nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0])) {
+        GGML_ASSERT(tensor->view_src == nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0]));
+        CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, stream));
+        return;
+    }
+    const size_t nbytes = ggml_nbytes(tensor);
+    void * tmp = nullptr;
+    CUDA_CHECK(cudaMalloc(&tmp, nbytes));
+    CUDA_CHECK(cudaMemcpyAsync(tmp, tensor->data, nbytes, cudaMemcpyDeviceToDevice, stream));
+    ggml_tensor tmp_tensor = *tensor;
+    tmp_tensor.data = tmp;
+    ggml_cuda_wl_convert_tensor(&tmp_tensor, /*to_split =*/ false, stream);
+    CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tmp + offset, size, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaFree(tmp));
+}
+
+static void ggml_backend_cuda_wl_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+    ggml_backend_cuda_wl_buffer_context * ctx = (ggml_backend_cuda_wl_buffer_context *) buffer->context;
+
+    ggml_cuda_set_device(ctx->device);
+    ggml_cuda_wl_read_tensor(tensor, data, offset, size, cudaStreamPerThread);
+    CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
+}
+
+static bool ggml_backend_cuda_wl_buffer_cpy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * src, ggml_tensor * dst) {
+    // only through the host, which converts
+    GGML_UNUSED_VARS(buffer, src, dst);
+    return false;
+}
+
+static const ggml_backend_buffer_i ggml_backend_cuda_wl_buffer_interface = {
+    /* .free_buffer     = */ ggml_backend_cuda_wl_buffer_free_buffer,
+    /* .get_base        = */ ggml_backend_cuda_buffer_get_base,
+    /* .init_tensor     = */ ggml_backend_cuda_buffer_init_tensor,
+    /* .memset_tensor   = */ NULL,
+    /* .set_tensor      = */ ggml_backend_cuda_wl_buffer_set_tensor,
+    /* .get_tensor      = */ ggml_backend_cuda_wl_buffer_get_tensor,
+    /* .set_tensor_2d   = */ NULL,
+    /* .get_tensor_2d   = */ NULL,
+    /* .cpy_tensor      = */ ggml_backend_cuda_wl_buffer_cpy_tensor,
+    /* .clear           = */ ggml_backend_cuda_buffer_clear,
+    /* .reset           = */ NULL,
+    /* .set_tensor_n    = */ NULL,
+    /* .get_tensor_n    = */ NULL,
+    /* .cpy_tensor_n    = */ NULL,
+};
+
+
+static ggml_backend_buffer_t ggml_backend_cuda_wl_buffer_type_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *) buft->context;
+
+    ggml_cuda_set_device(buft_ctx->device);
+
+    void * dev_ptr = nullptr;
+    if (size > 0) {
+        cudaError_t err = ggml_cuda_device_malloc(&dev_ptr, size, buft_ctx->device);
+        if (err != cudaSuccess) {
+            (void) cudaGetLastError();
+            GGML_LOG_ERROR("%s: allocating %.2f MiB on device %d: cudaMalloc failed: %s\n", __func__, size / 1024.0 / 1024.0, buft_ctx->device, cudaGetErrorString(err));
+            return nullptr;
+        }
+    }
+
+    ggml_backend_cuda_wl_buffer_context * ctx = new ggml_backend_cuda_wl_buffer_context(buft_ctx->device, dev_ptr);
+
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_wl_buffer_interface, ctx, size);
+}
+
+static const ggml_backend_buffer_type_i ggml_backend_cuda_wl_buffer_type_interface = {
+    /* .get_name            = */ ggml_backend_cuda_buffer_type_get_name,
+    /* .alloc_buffer        = */ ggml_backend_cuda_wl_buffer_type_alloc_buffer,
+    /* .alloc_buffer_n      = */ NULL,
+    /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
+    /* .get_max_size        = */ NULL,
+    /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
+    /* .get_alloc_size_n    = */ NULL,
+    /* .is_host             = */ NULL,
+};
+
+static ggml_backend_buffer_type_t ggml_backend_cuda_wl_buffer_type(int device) {
+    static std::mutex mutex;
+    std::lock_guard<std::mutex> lock(mutex);
+
+    if (device >= ggml_backend_cuda_get_device_count()) {
+        return nullptr;
+    }
+
+    ggml_backend_buffer_type * bufts = ggml_backend_cuda_wl_buffer_types;
+    static bool initialized = false;
+
+    if (!initialized) {
+        for (int i = 0; i < ggml_backend_cuda_get_device_count(); i++) {
+            bufts[i] = {
+                /* .iface    = */ ggml_backend_cuda_wl_buffer_type_interface,
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_cuda_reg(), i),
+                /* .context  = */ new ggml_backend_cuda_buffer_type_context{i, GGML_CUDA_NAME + std::to_string(i) + "_WL"},
+            };
+        }
+        initialized = true;
+    }
+
+    return &bufts[device];
+}
+
+// GGML_CUDA_WEIGHT_LAYOUT=0 keeps every weight in the GGUF layout
+static bool ggml_cuda_wl_enabled() {
+    static const bool enabled = [] {
+        const char * env = getenv("GGML_CUDA_WEIGHT_LAYOUT");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    return enabled;
+}
+
+static ggml_backend_buffer_type_t * ggml_backend_cuda_dev_get_extra_bufts(ggml_backend_dev_t dev);
+
+// the weight-layout buffer type takes the weights of ops that read the split layout (see supports_op)
+static bool ggml_backend_cuda_wl_supports_op(const ggml_tensor * op) {
+    const ggml_tensor * w = op->src[0];
+    if (op->op != GGML_OP_MUL_MAT && op->op != GGML_OP_MUL_MAT_ID) {
+        return false;
+    }
+    const ggml_tensor * base = w->view_src ? w->view_src : w;
+    if (!ggml_cuda_wl_supported(w->type, w->ne[0]) || base->ne[0] != w->ne[0] || base->type != w->type) {
+        return false;
+    }
+    // whole rows: the scales of a row follow its values
+    if (w->nb[1] != ggml_row_size(w->type, w->ne[0]) || w->view_offs % w->nb[1] != 0) {
+        return false;
+    }
+    for (int i = 1; i < GGML_MAX_SRC; i++) {
+        if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda_wl(op->src[i]->buffer->buft)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Communication context for multi-GPU AllReduce during tensor parallelism.
@@ -1964,7 +2179,14 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     } else {
         src0_alloc.alloc(ggml_nelements(src0));
 
-        if (ggml_is_contiguously_allocated(src0)) {
+        if (ggml_cuda_wl_is_split(src0)) {
+            // the split layout keeps the scales of a row after its values, converted row by row
+            ggml_cuda_wl_dequantize_split(src0->type, src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
+            s01 = ne00;
+            s02 = ne01*s01;
+            s03 = ne02*s02;
+            is_src0_cont_2 = true;
+        } else if (ggml_is_contiguously_allocated(src0)) {
             const auto convert_func = traits::convert(src0->type);
             GGML_ASSERT(convert_func != nullptr);
             convert_func(src0->data, src0_alloc.get(), ggml_nelements(src0), main_stream);
@@ -3002,6 +3224,12 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
+    if (buf->buft == ggml_backend_cuda_wl_buffer_type(cuda_ctx->device)) {
+        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
+        ggml_cuda_wl_tensor_written(buf, tensor, size, cuda_ctx->stream());
+        return;
+    }
+
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
     CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
@@ -3010,6 +3238,11 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
 static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_context * cuda_ctx = (ggml_backend_cuda_context *) backend->context;
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+
+    if (buf->buft == ggml_backend_cuda_wl_buffer_type(cuda_ctx->device)) {
+        ggml_cuda_wl_read_tensor(tensor, data, offset, size, cuda_ctx->stream());
+        return;
+    }
 
     GGML_ASSERT(buf->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) && "unsupported buffer type");
 
@@ -3488,6 +3721,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     if (node->src[j] != nullptr) {
                         assert(node->src[j]->buffer);
                         assert(node->src[j]->buffer->buft == ggml_backend_cuda_buffer_type(cuda_ctx->device) ||
+                               node->src[j]->buffer->buft == ggml_backend_cuda_wl_buffer_type(cuda_ctx->device) ||
                                (integrated && ggml_backend_buft_is_cuda_host(node->src[j]->buffer->buft)));
                     }
                 }
@@ -4191,13 +4425,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
 
     // check if all the sources are allocated on this device
+    bool src_wl = false;
     for (int i = 0; i < GGML_MAX_SRC; i++) {
-        if (op->src[i] && op->src[i]->buffer && ggml_backend_buft_is_cuda(op->src[i]->buffer->buft)) {
+        if (op->src[i] && op->src[i]->buffer && (ggml_backend_buft_is_cuda(op->src[i]->buffer->buft) || ggml_backend_buft_is_cuda_wl(op->src[i]->buffer->buft))) {
             ggml_backend_cuda_buffer_type_context * buft_ctx = (ggml_backend_cuda_buffer_type_context *)op->src[i]->buffer->buft->context;
             if (buft_ctx->device != dev_ctx->device) {
                 return false;
             }
+            src_wl |= ggml_backend_buft_is_cuda_wl(op->src[i]->buffer->buft);
         }
+    }
+    // weights in the split layout: only the mat-muls that read it
+    if (src_wl && !ggml_backend_cuda_wl_supports_op(op)) {
+        return false;
     }
 
     switch (op->op) {
@@ -4730,7 +4970,16 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
 static bool ggml_backend_cuda_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
     const bool integrated = ggml_cuda_info().devices[dev_ctx->device].integrated;
-    return (ggml_backend_buft_is_cuda(buft) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
+    return ((ggml_backend_buft_is_cuda(buft) || ggml_backend_buft_is_cuda_wl(buft)) && buft->device == dev) || (integrated && ggml_backend_buft_is_cuda_host(buft));
+}
+
+// the weight-layout buffer type is the device's extra buffer type, tried before the default one
+static ggml_backend_buffer_type_t * ggml_backend_cuda_dev_get_extra_bufts(ggml_backend_dev_t dev) {
+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
+    static ggml_backend_buffer_type_t extra[GGML_CUDA_MAX_DEVICES][2] = {};
+    extra[dev_ctx->device][0] = ggml_cuda_wl_enabled() ? ggml_backend_cuda_wl_buffer_type(dev_ctx->device) : nullptr;
+    extra[dev_ctx->device][1] = nullptr;
+    return extra[dev_ctx->device];
 }
 
 static int64_t get_op_batch_size(const ggml_tensor * op) {
@@ -4915,6 +5164,9 @@ static void * ggml_backend_cuda_reg_get_proc_address(ggml_backend_reg_t reg, con
     }
     if (strcmp(name, "ggml_backend_get_features") == 0) {
         return (void *)ggml_backend_cuda_get_features;
+    }
+    if (strcmp(name, "ggml_backend_dev_get_extra_bufts") == 0) {
+        return (void *)ggml_backend_cuda_dev_get_extra_bufts;
     }
     return nullptr;
 }
