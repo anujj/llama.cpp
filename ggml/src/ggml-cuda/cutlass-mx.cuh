@@ -21,5 +21,6 @@ void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_te
 
 // A MUL_MAT_ID whose result only feeds the MoE weighted reduction: dst = sum over the slots of (result * expert_scale) * weights.
 // The result of mmid is not written, the reduction reads the result columns in the order of the grouped GEMM.
-void ggml_cuda_cutlass_mul_mat_id_weighted_sum(ggml_backend_cuda_context & ctx, ggml_tensor * mmid,
+// glu != nullptr: the src1 of mmid is this SwiGLU, which is computed in the quantization of src1 and not written.
+void ggml_cuda_cutlass_mul_mat_id_weighted_sum(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * mmid,
         const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst);

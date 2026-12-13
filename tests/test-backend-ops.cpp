@@ -7682,6 +7682,48 @@ struct test_mul_mat_id_reduce : public test_mul_mat_id {
     }
 };
 
+// SwiGLU, MUL_MAT_ID and the MoE weighted reduction of an MoE FFN down projection (CUDA computes the SwiGLU in the quantization of src1)
+struct test_mul_mat_id_glu_reduce : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",glu_reduce=1"; }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_context * ctx_as = test_weight_buft_extra() && ctx_weights_cur ? ctx_weights_cur : ctx;
+        ggml_tensor * as = ggml_new_tensor_3d(ctx_as, type_a, k, m, n_mats);
+        ggml_set_name(as, "as");
+
+        ggml_tensor * ids = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_mats, n);
+        ggml_set_name(ids, "ids");
+        if (n_used != n_mats) {
+            ids = ggml_view_2d(ctx, ids, n_used, n, ids->nb[1], 0);
+            ggml_set_name(ids, "view_of_ids");
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, ids); // as in a model, the ids come before the FFN
+            }
+        }
+
+        ggml_tensor * gate = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
+        ggml_set_name(gate, "gate");
+        ggml_tensor * up = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, k, n_used, n);
+        ggml_set_name(up, "up");
+        ggml_tensor * h = ggml_swiglu_split(ctx, gate, up);
+        ggml_set_name(h, "swiglu");
+
+        ggml_tensor * experts = ggml_mul_mat_id(ctx, as, h, ids);
+        ggml_set_name(experts, "experts");
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_used, n);
+        ggml_set_name(weights, "router_weights");
+        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        ggml_tensor * out = nullptr;
+        for (int64_t slot = 0; slot < n_used; ++slot) {
+            ggml_tensor * view = ggml_view_2d(ctx, weighted, m, n, weighted->nb[2], slot*weighted->nb[1]);
+            out = out ? ggml_add(ctx, out, view) : view;
+        }
+        ggml_set_name(out, "moe_reduce");
+        return out;
+    }
+};
+
 // MUL_MAT_ID with all slots skipped, the result is all zeros
 struct test_mul_mat_id_skip_all : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -14937,6 +14979,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_reduce(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, true, 2048, n, 512));
     }
     test_cases.emplace_back(new test_mul_mat_id_reduce(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, true, 2048, 512, 512, 0, false, true));
+    for (int64_t n : {64, 512, 600}) {
+        test_cases.emplace_back(new test_mul_mat_id_glu_reduce(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, true, 2048, n, 512));
+    }
     for (int64_t n : {1, 4, 8, 16, 24, 512}) {
         test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 1000, n, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32,  512, n, 2304, {1, 1}, {1, 1}));

@@ -1,5 +1,6 @@
 #include "cutlass-mx.cuh"
 #include "mmid.cuh"
+#include "unary.cuh"
 #include "weight-layout.cuh"
 
 #ifdef GGML_CUDA_CUTLASS
@@ -309,11 +310,12 @@ static __global__ void k_cutlass_moe_args(
     }
 }
 
-// src1 rows of the sorted entries to MXFP8: 4 values per thread, entry blockIdx.y
+// src1 rows of the sorted entries to MXFP8: 4 values per thread, entry blockIdx.y.
+// up != nullptr: src1 is the gate of a SwiGLU, the rows are silu(src1) * up (up has the layout of src1).
 template <typename src_t>
-static __global__ void k_cutlass_moe_quantize(const char * __restrict__ src1, const int64_t nb11, const int32_t * __restrict__ ids_src1,
-        const int32_t * __restrict__ expert_of, const int32_t * __restrict__ bounds, const int32_t * __restrict__ pbounds,
-        uint8_t * __restrict__ q, uint8_t * __restrict__ sf, const int k) {
+static __global__ void k_cutlass_moe_quantize(const char * __restrict__ src1, const char * __restrict__ up, const int64_t nb11,
+        const int32_t * __restrict__ ids_src1, const int32_t * __restrict__ expert_of, const int32_t * __restrict__ bounds,
+        const int32_t * __restrict__ pbounds, uint8_t * __restrict__ q, uint8_t * __restrict__ sf, const int k) {
     const int64_t j = blockIdx.y;
     const int     e = expert_of[j];
     if (e < 0) {
@@ -325,6 +327,14 @@ static __global__ void k_cutlass_moe_quantize(const char * __restrict__ src1, co
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (valid) {
         ggml_cuda_cutlass_load4((const src_t *) (src1 + ids_src1[j]*nb11) + i, v);
+        if (up) {
+            float u[4];
+            ggml_cuda_cutlass_load4((const src_t *) (up + ids_src1[j]*nb11) + i, u);
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                v[l] = ggml_cuda_op_silu_single(v[l]) * u[l];
+            }
+        }
     }
     int e8;
     const uint32_t q4 = ggml_cuda_cutlass_mxfp8_x4(v, e8);
@@ -483,9 +493,10 @@ struct ggml_cuda_cutlass_moe_result {
     explicit ggml_cuda_cutlass_moe_result(ggml_cuda_pool & pool) : ids_dst(pool), expert_of(pool), inv(pool), d(pool) {}
 };
 
-// dst: the MUL_MAT_ID result, only the rows of skipped slots are written (zeros)
+// dst: the MUL_MAT_ID result, only the rows of skipped slots are written (zeros).
+// up != nullptr: src1 is the gate of a SwiGLU whose result is the input of the MUL_MAT_ID, up its other input.
 static void ggml_cuda_cutlass_moe_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-        ggml_tensor * dst, ggml_cuda_cutlass_moe_result & res) {
+        ggml_tensor * dst, ggml_cuda_cutlass_moe_result & res, const ggml_tensor * up = nullptr) {
     const int64_t m          = src0->ne[1];
     const int64_t k          = src0->ne[0];
     const int64_t n_experts  = src0->ne[2];
@@ -548,11 +559,12 @@ static void ggml_cuda_cutlass_moe_gemm(ggml_backend_cuda_context & ctx, const gg
 
         const int block_size = 256;
         const dim3 num_blocks((k/4 + block_size - 1) / block_size, n_entries);
+        const char * up_data = up ? (const char *) up->data : nullptr;
         if (src1->type == GGML_TYPE_F32) {
-            k_cutlass_moe_quantize<float><<<num_blocks, block_size, 0, stream>>>((const char *) src1->data, src1->nb[1], ids_src1.get(),
+            k_cutlass_moe_quantize<float><<<num_blocks, block_size, 0, stream>>>((const char *) src1->data, up_data, src1->nb[1], ids_src1.get(),
                 res.expert_of.get(), bounds.get(), pbounds.get(), b_q.get(), b_sf.get(), k);
         } else {
-            k_cutlass_moe_quantize<nv_bfloat16><<<num_blocks, block_size, 0, stream>>>((const char *) src1->data, src1->nb[1], ids_src1.get(),
+            k_cutlass_moe_quantize<nv_bfloat16><<<num_blocks, block_size, 0, stream>>>((const char *) src1->data, up_data, src1->nb[1], ids_src1.get(),
                 res.expert_of.get(), bounds.get(), pbounds.get(), b_q.get(), b_sf.get(), k);
         }
         CUDA_CHECK(cudaGetLastError());
@@ -586,15 +598,20 @@ void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_te
     CUDA_CHECK(cudaGetLastError());
 }
 
-void ggml_cuda_cutlass_mul_mat_id_weighted_sum(ggml_backend_cuda_context & ctx, ggml_tensor * mmid,
+void ggml_cuda_cutlass_mul_mat_id_weighted_sum(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * mmid,
         const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst) {
     const ggml_tensor * src0 = mmid->src[0];
     const ggml_tensor * ids  = mmid->src[2];
     if (ggml_cuda_cutlass_debug()) {
-        GGML_LOG_INFO("%s: %s with the weighted sum into %s\n", __func__, mmid->name, dst->name);
+        GGML_LOG_INFO("%s: %s%s with the weighted sum into %s\n", __func__, glu ? "SwiGLU + " : "", mmid->name, dst->name);
     }
     ggml_cuda_cutlass_moe_result res(ctx.pool());
-    ggml_cuda_cutlass_moe_gemm(ctx, src0, mmid->src[1], ids, mmid, res);
+    if (glu) {
+        GGML_ASSERT(mmid->src[1] == glu);
+        ggml_cuda_cutlass_moe_gemm(ctx, src0, glu->src[0], ids, mmid, res, glu->src[1]);
+    } else {
+        ggml_cuda_cutlass_moe_gemm(ctx, src0, mmid->src[1], ids, mmid, res);
+    }
 
     GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights));
     GGML_ASSERT(expert_scale == nullptr || (expert_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(expert_scale)));
@@ -691,9 +708,9 @@ void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_te
     GGML_ABORT("built without GGML_CUDA_CUTLASS");
 }
 
-void ggml_cuda_cutlass_mul_mat_id_weighted_sum(ggml_backend_cuda_context & ctx, ggml_tensor * mmid,
+void ggml_cuda_cutlass_mul_mat_id_weighted_sum(ggml_backend_cuda_context & ctx, const ggml_tensor * glu, ggml_tensor * mmid,
         const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst) {
-    GGML_UNUSED_VARS(ctx, mmid, expert_scale, weights, dst);
+    GGML_UNUSED_VARS(ctx, glu, mmid, expert_scale, weights, dst);
     GGML_ABORT("built without GGML_CUDA_CUTLASS");
 }
 

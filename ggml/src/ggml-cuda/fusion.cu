@@ -826,15 +826,14 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
 }
 
 // returns whether the write (out) nodes overwrite the read nodes in operation
-// may_alias and may_alias2 are srcs that the fused kernel reads completely before it writes over them,
+// may_alias are srcs that the fused kernel reads completely before it writes over them,
 // a contiguous src with the same type, data and size as one of them (e.g. a reshape of it) is skipped too
-static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
-                                                 const int           node_idx,
-                                                 const int           node_count,
-                                                 const int *         out_nodes,
-                                                 const int           out_count,
-                                                 const ggml_tensor * may_alias = nullptr,
-                                                 const ggml_tensor * may_alias2 = nullptr) {
+static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph *                         cgraph,
+                                                 const int                                   node_idx,
+                                                 const int                                   node_count,
+                                                 const int *                                 out_nodes,
+                                                 const int                                   out_count,
+                                                 std::initializer_list<const ggml_tensor *>  may_alias) {
     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
         const int64_t a_start = (int64_t) a->data;
         const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
@@ -866,7 +865,7 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                     return a && (src == a || (src->data == a->data && src->type == a->type &&
                         ggml_nbytes(src) == ggml_nbytes(a) && ggml_is_contiguous(src) && ggml_is_contiguous(a)));
                 };
-                if (!src || src->op == GGML_OP_NONE || is_alias(may_alias) || is_alias(may_alias2)) {
+                if (!src || src->op == GGML_OP_NONE || std::any_of(may_alias.begin(), may_alias.end(), is_alias)) {
                     continue;
                 }
 
@@ -890,6 +889,15 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
     }
 
     return is_ok;
+}
+
+static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
+                                                 const int           node_idx,
+                                                 const int           node_count,
+                                                 const int *         out_nodes,
+                                                 const int           out_count,
+                                                 const ggml_tensor * may_alias = nullptr) {
+    return ggml_cuda_check_fusion_memory_ranges(cgraph, node_idx, node_count, out_nodes, out_count, {may_alias});
 }
 
 // The long form spans 2*k + 1 nodes. ggml_can_fuse_subgraph() accepts at most
@@ -2698,22 +2706,34 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
         }
     }
 
-    // MUL_MAT_ID through CUTLASS whose result only feeds the MoE weighted reduction: the reduction reads the sorted result columns
-    if (node->op == GGML_OP_MUL_MAT_ID && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
-            ggml_cuda_cutlass_should_use_mul_mat_id(node->src[0], node->src[1], node->src[2], node)) {
-        ggml_cuda_moe_weighted_reduction_match match;
-        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == node) {
-            const int node_count = match.node_count + 1;
-            std::vector<ggml_op> ops(node_count);
-            for (int k = 0; k < node_count; ++k) {
-                ops[k] = cgraph->nodes[i + k]->op;
-            }
-            const int output_idx = i + node_count - 1;
-            // src1 and the ids of the MUL_MAT_ID are read completely (sorted copy of src1) before the reduction writes dst
-            if (ggml_can_fuse_subgraph(cgraph, i, node_count, ops.data(), &output_idx, 1) &&
-                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, node_count, &output_idx, 1, node->src[1], node->src[2])) {
-                ggml_cuda_cutlass_mul_mat_id_weighted_sum(*cuda_ctx, node, match.expert_scale, match.weights, match.dst);
-                return node_count - 1;
+    // MUL_MAT_ID through CUTLASS whose result only feeds the MoE weighted reduction: the reduction reads the sorted result columns.
+    // A SwiGLU right before it whose result only feeds the MUL_MAT_ID is computed in the quantization of its src1.
+    {
+        const bool is_glu = node->op == GGML_OP_GLU && ggml_get_glu_op(node) == GGML_GLU_OP_SWIGLU && node->src[1] != nullptr &&
+            ggml_get_op_params_i32(node, 1) == 0 && node->type == GGML_TYPE_F32 && ggml_is_contiguous(node) &&
+            ggml_are_same_shape(node, node->src[0]) && ggml_are_same_stride(node, node->src[0]) &&
+            ggml_are_same_shape(node, node->src[1]) && ggml_are_same_stride(node, node->src[1]);
+        const int imm = is_glu ? i + 1 : i;
+        ggml_tensor * mmid = imm < cgraph->n_nodes ? cgraph->nodes[imm] : nullptr;
+        if ((is_glu || node->op == GGML_OP_MUL_MAT_ID) && mmid && mmid->op == GGML_OP_MUL_MAT_ID && (!is_glu || mmid->src[1] == node) &&
+                imm + 1 < cgraph->n_nodes && cgraph->nodes[imm + 1]->op == GGML_OP_MUL &&
+                ggml_cuda_cutlass_should_use_mul_mat_id(mmid->src[0], mmid->src[1], mmid->src[2], mmid)) {
+            ggml_cuda_moe_weighted_reduction_match match;
+            if (ggml_cuda_match_moe_weighted_reduction(cgraph, imm + 1, match) && match.experts == mmid) {
+                const int node_count = match.node_count + 1 + (imm - i);
+                std::vector<ggml_op> ops(node_count);
+                for (int k = 0; k < node_count; ++k) {
+                    ops[k] = cgraph->nodes[i + k]->op;
+                }
+                const int output_idx = i + node_count - 1;
+                // the inputs of the SwiGLU or MUL_MAT_ID and the ids are read completely (sorted copy of src1) before the reduction writes dst
+                const bool ranges_ok = is_glu ?
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, node_count, &output_idx, 1, {node->src[0], node->src[1], mmid->src[2]}) :
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, node_count, &output_idx, 1, {mmid->src[1], mmid->src[2]});
+                if (ggml_can_fuse_subgraph(cgraph, i, node_count, ops.data(), &output_idx, 1) && ranges_ok) {
+                    ggml_cuda_cutlass_mul_mat_id_weighted_sum(*cuda_ctx, is_glu ? node : nullptr, mmid, match.expert_scale, match.weights, match.dst);
+                    return node_count - 1;
+                }
             }
         }
     }
