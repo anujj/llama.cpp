@@ -316,7 +316,7 @@ void ggml_cuda_mul_mat_q(
             ne02, ne12, s02, s12, s2,
             ne03, ne13, s03, s13, s3,
             ntj, J_best, fusion_device};
-        args.x_split = ggml_cuda_wl_is_split(src0);
+        args.x_scales = ggml_cuda_wl_scales(src0);
         ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
         return;
     }
@@ -398,7 +398,7 @@ void ggml_cuda_mul_mat_q(
         ne02,    1, s02, s12, s2,
         ne03, ne13, s03, s13, s3,
         ntj, J_best, fusion_device};
-    args.x_split = ggml_cuda_wl_is_split(src0);
+    args.x_scales = ggml_cuda_wl_scales(src0);
 
     ggml_cuda_mul_mat_q_switch_type(ctx, args, stream, prec_src1);
 }

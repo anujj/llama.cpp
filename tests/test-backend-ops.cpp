@@ -75,7 +75,8 @@ static int test_parallel_workers(int default_workers) {
     return default_workers;
 }
 
-static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f) {
+// block_exp > 0: every 32 values are multiplied by 2^e, e random in [-block_exp, block_exp], so that block-scaled types get different block scales
+static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float max = 1.0f, int block_exp = 0) {
     if (ggml_is_empty(tensor)) {
         return;
     }
@@ -106,6 +107,16 @@ static void init_tensor_uniform(ggml_tensor * tensor, float min = -1.0f, float m
             }
             for (auto & t : tasks) {
                 t.get();
+            }
+        }
+    }
+    if (block_exp > 0) {
+        std::default_random_engine gen(std::random_device{}());
+        std::uniform_int_distribution<int> distribution(-block_exp, block_exp);
+        for (size_t i = 0; i < nels; i += 32) {
+            const float f = ldexpf(1.0f, distribution(gen));
+            for (size_t j = i; j < std::min(nels, i + 32); j++) {
+                data[j] *= f;
             }
         }
     }
@@ -7214,6 +7225,17 @@ struct test_mul_mat : public test_case {
     }
 };
 
+// MUL_MAT with different scales in the blocks of a block-scaled src0 (uniform values give all blocks about the same scale)
+struct test_mul_mat_block_exp : public test_mul_mat {
+    using test_mul_mat::test_mul_mat;
+    std::string vars() override { return test_mul_mat::vars() + ",block_exp=4"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            init_tensor_uniform(t, -1.0f, 1.0f, strcmp(t->name, "a") == 0 ? 4 : 0);
+        }
+    }
+};
+
 // GGML_HINT_SRC0_IS_HADAMARD
 struct test_mul_mat_hadamard : public test_mul_mat {
     test_mul_mat_hadamard(ggml_type type_a = GGML_TYPE_F32, ggml_type type_b = GGML_TYPE_F32,
@@ -7604,6 +7626,19 @@ struct test_mul_mat_id_wide_range : public test_mul_mat_id {
         // "as" is in the weights context with GGML_TEST_WEIGHT_BUFT=extra
         if (ggml_tensor * as = ggml_get_tensor(ctx, "as")) {
             init_tensor_uniform(as, -1e5f, 1e5f);
+        }
+    }
+};
+
+// MUL_MAT_ID with different scales in the blocks of a block-scaled src0
+struct test_mul_mat_id_block_exp : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",block_exp=4"; }
+    void initialize_tensors(ggml_context * ctx) override {
+        test_mul_mat_id::initialize_tensors(ctx);
+        // "as" is in the weights context with GGML_TEST_WEIGHT_BUFT=extra
+        if (ggml_tensor * as = ggml_get_tensor(ctx, "as")) {
+            init_tensor_uniform(as, -1.0f, 1.0f, 4);
         }
     }
 };
@@ -14858,6 +14893,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, false, 2048, n, 512));
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_BF16, 16, 4, true, 512, 13, 2048));
+    for (int64_t n : {1, 4, 8, 16, 24, 512}) {
+        test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 1000, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32,  512, n, 2304, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_id_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, false, 512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, false, 2048, n, 512));
+    }
 
     // f32 -> f16 convert of src1 with a launch range past INT_MAX (qwen4 PLE conv shape, n_tokens = 2048)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 2048, 4, {8192, 1}, {1, 1}));

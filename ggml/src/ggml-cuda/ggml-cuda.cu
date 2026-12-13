@@ -1379,19 +1379,36 @@ ggml_backend_buffer_type_t ggml_backend_cuda_buffer_type(int device) {
 }
 
 // CUDA weight-layout buffer type: block-scaled weights in the split layout (weight-layout.cuh).
-// Rows are converted in place once all bytes of a tensor are written (in one or more set_tensor calls),
-// and converted back on read, so the GGUF layout is what goes in and comes out.
+// Writes go through a staging buffer on the device, from which a kernel puts the bytes at their places in the split layout,
+// reads go the other way, so the GGUF layout is what goes in and comes out.
+
+static constexpr size_t GGML_CUDA_WL_STAGING_SIZE = 8u << 20;
 
 struct ggml_backend_cuda_wl_buffer_context : ggml_backend_cuda_buffer_context {
-    std::unordered_map<const ggml_tensor *, size_t> written; // bytes of a tensor written so far, for chunked uploads
+    void * staging = nullptr; // GGML_CUDA_WL_STAGING_SIZE bytes, allocated on first use
 
     ggml_backend_cuda_wl_buffer_context(int device, void * dev_ptr) : ggml_backend_cuda_buffer_context(device, dev_ptr) {
         name += "_WL";
     }
+
+    ~ggml_backend_cuda_wl_buffer_context() {
+        if (staging != nullptr) {
+            CUDA_CHECK(cudaFree(staging));
+        }
+    }
+
+    void * get_staging() {
+        if (staging == nullptr) {
+            CUDA_CHECK(cudaMalloc(&staging, GGML_CUDA_WL_STAGING_SIZE));
+        }
+        return staging;
+    }
 };
 
 static void ggml_backend_cuda_wl_buffer_free_buffer(ggml_backend_buffer_t buffer) {
-    delete (ggml_backend_cuda_wl_buffer_context *) buffer->context;
+    ggml_backend_cuda_wl_buffer_context * ctx = (ggml_backend_cuda_wl_buffer_context *) buffer->context;
+    ggml_cuda_set_device(ctx->device);
+    delete ctx;
 }
 
 static bool ggml_backend_buffer_is_cuda_wl(ggml_backend_buffer_t buffer) {
@@ -1403,25 +1420,31 @@ bool ggml_cuda_wl_is_split(const ggml_tensor * t) {
     return base->buffer && ggml_backend_buffer_is_cuda_wl(base->buffer) && ggml_cuda_wl_supported(base->type, base->ne[0]);
 }
 
-// convert all rows of t (not a view) to the split layout in place on stream
-static void ggml_cuda_wl_split_tensor(const ggml_tensor * t, cudaStream_t stream) {
-    GGML_ASSERT(t->view_src == nullptr && ggml_is_contiguous(t));
-    ggml_cuda_wl_split_rows(t->type, t->data, ggml_nrows(t), t->ne[0] / ggml_cuda_wl_get_desc(t->type).qk, stream);
-}
-
-// after a write of [offset, offset + size): convert t once all of it was written
-static void ggml_cuda_wl_tensor_written(ggml_backend_buffer_t buffer, ggml_tensor * tensor, size_t size, cudaStream_t stream) {
+// [offset, offset + size) of the GGUF layout of tensor from or to the host, through the staging buffer, in the order of stream
+static void ggml_cuda_wl_copy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size,
+        bool to_device, cudaStream_t stream) {
     ggml_backend_cuda_wl_buffer_context * ctx = (ggml_backend_cuda_wl_buffer_context *) buffer->context;
-    if (tensor->view_src != nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0])) {
-        GGML_ASSERT(tensor->view_src == nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0]));
+    if (!ggml_cuda_wl_is_split(tensor)) {
+        if (to_device) {
+            CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, stream));
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, stream));
+        }
         return;
     }
-    size_t & written = ctx->written[tensor];
-    written += size;
-    GGML_ASSERT(written <= ggml_nbytes(tensor));
-    if (written == ggml_nbytes(tensor)) {
-        ctx->written.erase(tensor);
-        ggml_cuda_wl_split_tensor(tensor, stream);
+    GGML_ASSERT(tensor->view_src == nullptr && ggml_is_contiguous(tensor));
+    const int64_t nrows   = tensor->ne[1];
+    const int64_t nbpr    = tensor->ne[0] / ggml_cuda_wl_get_desc(tensor->type).qk;
+    void *        staging = ctx->get_staging();
+    for (size_t done = 0; done < size; done += GGML_CUDA_WL_STAGING_SIZE) {
+        const size_t n = std::min(GGML_CUDA_WL_STAGING_SIZE, size - done);
+        if (to_device) {
+            CUDA_CHECK(cudaMemcpyAsync(staging, (const char *) data + done, n, cudaMemcpyHostToDevice, stream));
+            ggml_cuda_wl_scatter(tensor->type, staging, tensor->data, offset + done, n, nrows, nbpr, stream);
+        } else {
+            ggml_cuda_wl_gather(tensor->type, tensor->data, staging, offset + done, n, nrows, nbpr, stream);
+            CUDA_CHECK(cudaMemcpyAsync((char *) data + done, staging, n, cudaMemcpyDeviceToHost, stream));
+        }
     }
 }
 
@@ -1429,45 +1452,15 @@ static void ggml_backend_cuda_wl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     ggml_backend_cuda_wl_buffer_context * ctx = (ggml_backend_cuda_wl_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cudaStreamPerThread));
-    ggml_cuda_wl_tensor_written(buffer, tensor, size, cudaStreamPerThread);
+    ggml_cuda_wl_copy_tensor(buffer, tensor, const_cast<void *>(data), offset, size, /*to_device =*/ true, cudaStreamPerThread);
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
-}
-
-// reads convert the rows that hold [offset, offset + size) back to the GGUF layout, in chunks through temporary memory
-static void ggml_cuda_wl_read_tensor(const ggml_tensor * tensor, void * data, size_t offset, size_t size, cudaStream_t stream) {
-    if (tensor->view_src != nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0])) {
-        GGML_ASSERT(tensor->view_src == nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0]));
-        CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, stream));
-        return;
-    }
-    if (size == 0) {
-        return;
-    }
-    const size_t  row_size = ggml_row_size(tensor->type, tensor->ne[0]);
-    const int64_t nbpr     = tensor->ne[0] / ggml_cuda_wl_get_desc(tensor->type).qk;
-    const int64_t r0       = offset / row_size;
-    const int64_t r1       = (offset + size + row_size - 1) / row_size;
-    const int64_t rows_per_chunk = std::max<int64_t>(1, std::min<int64_t>(r1 - r0, (int64_t) ((64ull << 20) / row_size)));
-
-    void * tmp = nullptr;
-    CUDA_CHECK(cudaMalloc(&tmp, rows_per_chunk*row_size));
-    for (int64_t r = r0; r < r1; r += rows_per_chunk) {
-        const int64_t nr = std::min(rows_per_chunk, r1 - r);
-        ggml_cuda_wl_unsplit_rows(tensor->type, (const char *) tensor->data + r*row_size, tmp, nr, nbpr, stream);
-        const size_t lo = std::max(offset, (size_t) r*row_size);
-        const size_t hi = std::min(offset + size, (size_t) (r + nr)*row_size);
-        CUDA_CHECK(cudaMemcpyAsync((char *) data + (lo - offset), (const char *) tmp + (lo - r*row_size), hi - lo, cudaMemcpyDeviceToHost, stream));
-    }
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    CUDA_CHECK(cudaFree(tmp));
 }
 
 static void ggml_backend_cuda_wl_buffer_get_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     ggml_backend_cuda_wl_buffer_context * ctx = (ggml_backend_cuda_wl_buffer_context *) buffer->context;
 
     ggml_cuda_set_device(ctx->device);
-    ggml_cuda_wl_read_tensor(tensor, data, offset, size, cudaStreamPerThread);
+    ggml_cuda_wl_copy_tensor(buffer, tensor, data, offset, size, /*to_device =*/ false, cudaStreamPerThread);
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
@@ -1572,8 +1565,8 @@ static bool ggml_backend_cuda_wl_supports_op(const ggml_tensor * op) {
     if (!ggml_cuda_wl_supported(w->type, w->ne[0]) || base->ne[0] != w->ne[0] || base->type != w->type) {
         return false;
     }
-    // whole rows: the scales of a row follow its values
-    if (w->nb[1] != ggml_row_size(w->type, w->ne[0]) || w->view_offs % w->nb[1] != 0) {
+    // whole matrices: the scales of a matrix follow the values of all its rows, the kernels address a matrix with 32-bit byte offsets
+    if (!ggml_is_contiguous(w) || w->view_offs != 0 || !ggml_are_same_shape(w, base) || w->nb[2] > INT_MAX) {
         return false;
     }
     for (int i = 1; i < GGML_MAX_SRC; i++) {
@@ -2180,8 +2173,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
         src0_alloc.alloc(ggml_nelements(src0));
 
         if (ggml_cuda_wl_is_split(src0)) {
-            // the split layout keeps the scales of a row after its values, converted row by row
-            ggml_cuda_wl_dequantize_split(src0->type, src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s01, s02, s03, main_stream);
+            ggml_cuda_wl_dequantize_split(src0->type, src0->data, src0_alloc.get(), ne00, ne01, ne02, ne03, s02, s03, main_stream);
             s01 = ne00;
             s02 = ne01*s01;
             s03 = ne02*s02;
@@ -3225,8 +3217,7 @@ static void ggml_backend_cuda_set_tensor_async(ggml_backend_t backend, ggml_tens
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     if (buf->buft == ggml_backend_cuda_wl_buffer_type(cuda_ctx->device)) {
-        CUDA_CHECK(cudaMemcpyAsync((char *) tensor->data + offset, data, size, cudaMemcpyHostToDevice, cuda_ctx->stream()));
-        ggml_cuda_wl_tensor_written(buf, tensor, size, cuda_ctx->stream());
+        ggml_cuda_wl_copy_tensor(buf, tensor, const_cast<void *>(data), offset, size, /*to_device =*/ true, cuda_ctx->stream());
         return;
     }
 
@@ -3240,7 +3231,7 @@ static void ggml_backend_cuda_get_tensor_async(ggml_backend_t backend, const ggm
     ggml_backend_buffer_t buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
 
     if (buf->buft == ggml_backend_cuda_wl_buffer_type(cuda_ctx->device)) {
-        ggml_cuda_wl_read_tensor(tensor, data, offset, size, cuda_ctx->stream());
+        ggml_cuda_wl_copy_tensor(buf, tensor, data, offset, size, /*to_device =*/ false, cuda_ctx->stream());
         return;
     }
 

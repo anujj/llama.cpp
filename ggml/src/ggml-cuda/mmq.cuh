@@ -3,6 +3,7 @@
 #include "common.cuh"
 #include "mmid.cuh"
 #include "unary.cuh"
+#include "weight-layout.cuh"
 
 #include <climits>
 #include <cstdint>
@@ -988,8 +989,28 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 
     constexpr int sz = sizeof(block_q8_1_mmq) / sizeof(int);
 
+    // split layout (weight-layout.cuh): x_gate are the scales of the first matrix,
+    // the loader gets the values and the scales of the first row of the tile and the block in the row
+    const char * x_load      = x;
+    const char * x_gate_load = x_gate;
+    int          offset_load = offset_x;
+    if constexpr (type == GGML_TYPE_MXFP6_E2M3) {
+        if (x_gate != nullptr) {
+            constexpr ggml_cuda_wl_desc desc = ggml_cuda_wl_get_desc(type);
+            const int64_t vrow      = int64_t(stride_row_x)*desc.vbytes;
+            const int64_t nrows_mat = (x_gate - x) / vrow;
+            const int64_t g         = offset_x / stride_row_x; // global row of the tile start
+            const int64_t m         = g / nrows_mat;
+            const int64_t r0        = g - m*nrows_mat;
+            const int64_t mat       = m*nrows_mat*stride_row_x*int64_t(desc.sbytes + desc.vbytes);
+            x_load      = x      + mat + r0*vrow;
+            x_gate_load = x_gate + mat + r0*stride_row_x*desc.sbytes;
+            offset_load = offset_x - g*stride_row_x;
+        }
+    }
+
     for (int kb0 = kb0_start; kb0 < kb0_stop; kb0 += blocks_per_iter) {
-        load_tiles(x, x_gate, tile_x, offset_x + kb0, tile_x_i_max, stride_row_x);
+        load_tiles(x_load, x_gate_load, tile_x, offset_load + kb0, tile_x_i_max, stride_row_x);
         {
             const int * by0 = y + ncols_y * (kb0 * qk / ne_block) * sz;
 #pragma unroll
@@ -1506,7 +1527,7 @@ struct mmq_args {
     int64_t ntj;
     int J_best; // Tile width in ne11(dense)/ne12(MoE) direction to use for optimal performance.
     ggml_cuda_mm_fusion_args_device fusion = {}; // gate != nullptr selects the fused gate/up/GLU path
-    bool x_split = false; // x is in the split layout (weight-layout.cuh), the kernel gets x_gate == x (only for types without gate fusion)
+    const char * x_scales = nullptr; // x in the split layout (weight-layout.cuh): the scales of its first matrix, the kernel gets them as x_gate
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config, const int cc) {
@@ -1560,7 +1581,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     if (has_fusion || !config.stream_k) {
         GGML_ASSERT((rows_innermost ? args.ntj : nti) <= 65535); // gridDim.y limit
         mul_mat_q<type, J, fallback, prec_src1, has_fusion><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-            (args.x, args.x_split ? args.x : (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+            (args.x, args.x_scales ? args.x_scales : (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -1589,7 +1610,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
         GGML_ASSERT(nti <= 65535);
         CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q<type, J, fallback, prec_src1, has_fusion, true>), nbytes_shared);
         mul_mat_q<type, J, fallback, prec_src1, has_fusion, true><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-            (args.x, args.x_split ? args.x : (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
+            (args.x, args.x_scales ? args.x_scales : (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, nullptr,
              args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -1640,7 +1661,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     }
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
     kernel<<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-        (args.x, args.x_split ? args.x : (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
+        (args.x, args.x_scales ? args.x_scales : (const char *) args.fusion.gate, args.y, args.ids_dst, args.tile_spec, args.dst, tmp_fixup.ptr,
          args.y_scale, args.fusion.glu_op, args.fusion.glu_limit, (const float *) args.fusion.x_scale, (const float *) args.fusion.gate_scale,
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
@@ -1724,7 +1745,7 @@ static void mul_mat_q_switch_fusion(ggml_backend_cuda_context & ctx, const mmq_a
         }
     }
     GGML_ASSERT(!args.fusion.gate);
-    GGML_ASSERT(!args.x_split || type == GGML_TYPE_MXFP6_E2M3);
+    GGML_ASSERT(!args.x_scales || type == GGML_TYPE_MXFP6_E2M3);
     mul_mat_q_switch_J<type, fallback, prec_src1, false>(ctx, args, stream);
 }
 
