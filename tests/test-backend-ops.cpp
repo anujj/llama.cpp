@@ -1244,6 +1244,11 @@ static int64_t test_cutlass_min_batch() {
     return s ? atoll(s) : 128;
 }
 
+static int64_t test_cutlass_moe_min_batch() {
+    const char * s = getenv("GGML_CUDA_CUTLASS_MOE_MIN_BATCH");
+    return s ? atoll(s) : 512;
+}
+
 static bool test_weight_buft_extra() {
     static const bool enabled = [] {
         const char * env = getenv("GGML_TEST_WEIGHT_BUFT");
@@ -7491,6 +7496,10 @@ struct test_mul_mat_id : public test_case {
         // src1 is converted to FP8 (cuBLASLt) only above 8 columns, MMVF (F32) and few-row MMQ (FP16) keep it precise
         if (type_a == GGML_TYPE_F8_E4M3 && backend_has_feature(backend, "NATIVE_FP8")) {
             return n > 8 ? 5e-3 : 1e-4;
+        }
+        // MX experts in the split layout go to a CUTLASS grouped GEMM for large batches, which quantizes src1 to MXFP8
+        if (type_a == GGML_TYPE_MXFP6_E2M3 && test_weight_buft_extra() && n >= test_cutlass_moe_min_batch() && backend_has_feature(backend, "CUTLASS_MX")) {
+            return 5e-3;
         }
         return max_nmse_err();
     }

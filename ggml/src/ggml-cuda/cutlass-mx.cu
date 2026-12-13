@@ -1,4 +1,5 @@
 #include "cutlass-mx.cuh"
+#include "mmid.cuh"
 #include "weight-layout.cuh"
 
 #ifdef GGML_CUDA_CUTLASS
@@ -34,9 +35,11 @@ static bool ggml_cuda_cutlass_debug() {
 namespace {
 
 struct cutlass_mx_module {
-    CUmodule   mod          = nullptr;
-    CUfunction w6a8_128x128 = nullptr;
-    CUfunction w6a8_128x64  = nullptr;
+    CUmodule   mod            = nullptr;
+    CUfunction w6a8_128x128   = nullptr;
+    CUfunction w6a8_128x64    = nullptr;
+    CUfunction w6a8_g_128x64  = nullptr;
+    CUfunction w6a8_g_128x32  = nullptr;
 };
 
 } // namespace
@@ -60,8 +63,12 @@ static const cutlass_mx_module & ggml_cuda_cutlass_get_module(int device) {
         CU_CHECK(cuModuleLoadData(&m.mod, image.data()));
         CU_CHECK(cuModuleGetFunction(&m.w6a8_128x128, m.mod, "ggml_cutlass_w6a8_128x128"));
         CU_CHECK(cuModuleGetFunction(&m.w6a8_128x64,  m.mod, "ggml_cutlass_w6a8_128x64"));
-        CU_CHECK(cuFuncSetAttribute(m.w6a8_128x128, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W6A8_128x128::Kernel::SharedStorageSize));
-        CU_CHECK(cuFuncSetAttribute(m.w6a8_128x64,  CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W6A8_128x64::Kernel::SharedStorageSize));
+        CU_CHECK(cuModuleGetFunction(&m.w6a8_g_128x64, m.mod, "ggml_cutlass_w6a8_g_128x64"));
+        CU_CHECK(cuModuleGetFunction(&m.w6a8_g_128x32, m.mod, "ggml_cutlass_w6a8_g_128x32"));
+        CU_CHECK(cuFuncSetAttribute(m.w6a8_128x128,  CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W6A8_128x128::Kernel::SharedStorageSize));
+        CU_CHECK(cuFuncSetAttribute(m.w6a8_128x64,   CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W6A8_128x64::Kernel::SharedStorageSize));
+        CU_CHECK(cuFuncSetAttribute(m.w6a8_g_128x64, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W6A8_G_128x64::Kernel::SharedStorageSize));
+        CU_CHECK(cuFuncSetAttribute(m.w6a8_g_128x32, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W6A8_G_128x32::Kernel::SharedStorageSize));
     }
     return m;
 }
@@ -122,7 +129,37 @@ static __host__ __device__ __forceinline__ int64_t ggml_cuda_cutlass_sf_index(co
     return ((row/128)*(k/128) + kblk/4)*512 + (row % 32)*16 + (row % 128 / 32)*4 + kblk % 4;
 }
 
-// 4 values per thread, 8 threads per block of 32 values. The UE8M0 scale is 2^ceil(log2(amax/448)): no E4M3 value is clipped.
+template <typename src_t>
+static __device__ __forceinline__ void ggml_cuda_cutlass_load4(const src_t * __restrict__ p, float (&v)[4]) {
+    if constexpr (std::is_same_v<src_t, float>) {
+        const float4 t = *(const float4 *) p;
+        v[0] = t.x; v[1] = t.y; v[2] = t.z; v[3] = t.w;
+    } else {
+        const uint2 t = *(const uint2 *) p;
+        const float2 f0 = __bfloat1622float2(*(const nv_bfloat162 *) &t.x);
+        const float2 f1 = __bfloat1622float2(*(const nv_bfloat162 *) &t.y);
+        v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
+    }
+}
+
+// The 4 values of a thread as E4M3 (one byte per value, in order) and the UE8M0 scale e8 of their block of 32 values (8 threads).
+// The scale is 2^ceil(log2(amax/448)): no E4M3 value is clipped. All threads of the warp take part.
+static __device__ __forceinline__ uint32_t ggml_cuda_cutlass_mxfp8_x4(const float (&v)[4], int & e8) {
+    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
+#pragma unroll
+    for (int offset = 1; offset < 8; offset *= 2) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
+    }
+    const uint32_t bits = __float_as_uint(amax / 448.0f);
+    e8 = min(int(bits >> 23) + ((bits & 0x7FFFFF) != 0), 254);
+    const float inv = e8 < 254 ? __uint_as_float(uint32_t(254 - e8) << 23) : __uint_as_float(0x00400000u);
+
+    const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v[0]*inv, v[1]*inv), __NV_SATFINITE, __NV_E4M3);
+    const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v[2]*inv, v[3]*inv), __NV_SATFINITE, __NV_E4M3);
+    return uint32_t(lo) | (uint32_t(hi) << 16);
+}
+
+// MXFP8 rows of k values: 4 values per thread, row blockIdx.y
 template <typename src_t>
 static __global__ void k_cutlass_quantize_mxfp8(const src_t * __restrict__ x, const int64_t stride_row, uint8_t * __restrict__ q,
         uint8_t * __restrict__ sf, const int k) {
@@ -132,38 +169,24 @@ static __global__ void k_cutlass_quantize_mxfp8(const src_t * __restrict__ x, co
 
     float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
     if (valid) {
-        const src_t * xr = x + row*stride_row + i;
-        if constexpr (std::is_same_v<src_t, float>) {
-            const float4 t = *(const float4 *) xr;
-            v[0] = t.x; v[1] = t.y; v[2] = t.z; v[3] = t.w;
-        } else {
-            const uint2 t = *(const uint2 *) xr;
-            const float2 f0 = __bfloat1622float2(*(const nv_bfloat162 *) &t.x);
-            const float2 f1 = __bfloat1622float2(*(const nv_bfloat162 *) &t.y);
-            v[0] = f0.x; v[1] = f0.y; v[2] = f1.x; v[3] = f1.y;
-        }
+        ggml_cuda_cutlass_load4(x + row*stride_row + i, v);
     }
-    float amax = fmaxf(fmaxf(fabsf(v[0]), fabsf(v[1])), fmaxf(fabsf(v[2]), fabsf(v[3])));
-#pragma unroll
-    for (int offset = 1; offset < 8; offset *= 2) {
-        amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, WARP_SIZE));
-    }
-    const uint32_t bits = __float_as_uint(amax / 448.0f);
-    const int      e8   = min(int(bits >> 23) + ((bits & 0x7FFFFF) != 0), 254);
-    const float    inv  = e8 < 254 ? __uint_as_float(uint32_t(254 - e8) << 23) : __uint_as_float(0x00400000u);
-
-    const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v[0]*inv, v[1]*inv), __NV_SATFINITE, __NV_E4M3);
-    const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v[2]*inv, v[3]*inv), __NV_SATFINITE, __NV_E4M3);
+    int e8;
+    const uint32_t q4 = ggml_cuda_cutlass_mxfp8_x4(v, e8);
     if (valid) {
-        *(uint32_t *) (q + row*k + i) = uint32_t(lo) | (uint32_t(hi) << 16);
+        *(uint32_t *) (q + row*k + i) = q4;
         if (threadIdx.x % 8 == 0) {
             sf[ggml_cuda_cutlass_sf_index(row, i/32, k)] = (uint8_t) e8;
         }
     }
 }
 
-// The row-major scales s of an m x k split weight to the CUTLASS layout, rows past m are zero. One thread per 16 bytes.
-static __global__ void k_cutlass_retile_sf(const uint8_t * __restrict__ s, uint8_t * __restrict__ sf, const int64_t m, const int64_t k) {
+// The row-major scales of m x k split weights to the CUTLASS layout, rows past m are zero. One thread per 16 bytes.
+// Matrix blockIdx.y has its scales at s + blockIdx.y*s_stride, they go to sf + blockIdx.y*sf_stride.
+static __global__ void k_cutlass_retile_sf(const uint8_t * __restrict__ s, uint8_t * __restrict__ sf, const int64_t m, const int64_t k,
+        const int64_t s_stride, const int64_t sf_stride) {
+    s  += blockIdx.y*s_stride;
+    sf += blockIdx.y*sf_stride;
     const int64_t nkb = k/128;
     const int64_t i   = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
     if (i >= (m + 127)/128*nkb*32) {
@@ -195,10 +218,320 @@ static void ggml_cuda_cutlass_quantize_src1(const ggml_tensor * src1, uint8_t * 
     CUDA_CHECK(cudaGetLastError());
 }
 
-static void ggml_cuda_cutlass_retile_sf(const uint8_t * s, uint8_t * sf, const int64_t m, const int64_t k, cudaStream_t stream) {
+static void ggml_cuda_cutlass_retile_sf(const uint8_t * s, uint8_t * sf, const int64_t m, const int64_t k, cudaStream_t stream,
+        const int nmat = 1, const int64_t s_stride = 0, const int64_t sf_stride = 0) {
     const int64_t nthreads   = (m + 127)/128*(k/128)*32;
     const int     block_size = 256;
-    k_cutlass_retile_sf<<<(nthreads + block_size - 1) / block_size, block_size, 0, stream>>>(s, sf, m, k);
+    const dim3    num_blocks((nthreads + block_size - 1) / block_size, nmat);
+    k_cutlass_retile_sf<<<num_blocks, block_size, 0, stream>>>(s, sf, m, k, s_stride, sf_stride);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------------
+// MUL_MAT_ID: one grouped GEMM over the experts. The (token, slot) entries are sorted by expert (ggml_cuda_launch_mm_ids_helper:
+// the skipped slots first, then the experts in ascending order), src1 is gathered and quantized in that order, and the result
+// columns are put back into dst.
+
+// the expert of each sorted entry (-1: skipped slot) and the first entry of each expert, bounds[n_experts] = n_entries
+static __global__ void k_cutlass_moe_bounds(const int32_t * __restrict__ ids, const int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_of,
+        int32_t * __restrict__ bounds, const int n_entries, const int n_expert_used, const int si1, const int n_experts) {
+    const int j = blockIdx.x*blockDim.x + threadIdx.x;
+    if (j >= n_entries) {
+        return;
+    }
+    auto expert = [&](const int jj) {
+        const int c = ids_dst[jj];
+        return max(ids[(c / n_expert_used)*si1 + c % n_expert_used], -1);
+    };
+    const int cur  = expert(j);
+    const int prev = j > 0 ? expert(j - 1) : -1;
+    expert_of[j] = cur;
+    for (int e = max(prev + 1, 0); e <= cur; ++e) {
+        bounds[e] = j;
+    }
+    if (j == n_entries - 1) {
+        for (int e = max(cur + 1, 0); e <= n_experts; ++e) {
+            bounds[e] = n_entries;
+        }
+    }
+}
+
+// the weights that share the sorted src1 (e.g. gate and up): their values, their scales in the CUTLASS layout and their sorted results
+struct ggml_cuda_cutlass_moe_weights {
+    const char *    a[2];
+    const uint8_t * sfa[2];
+    float *         d[2];
+};
+
+// The group arrays of the grouped GEMM, one CUDA block. Group g is expert g % n_experts of weight g / n_experts (nw weights that
+// share src1). pbounds: the first row of each expert in the scales of B, whose experts start at multiples of 128 rows.
+template <class G>
+static __global__ void k_cutlass_moe_args(
+        const int32_t * __restrict__ bounds, int32_t * __restrict__ pbounds, const int n_experts, const int nw, const int m, const int k,
+        typename G::ProblemShape::UnderlyingProblemShape * problem,
+        const typename G::ElementA::DataType ** ptr_a, typename G::Kernel::InternalStrideA * stride_a,
+        const typename G::ElementB::DataType ** ptr_b, typename G::Kernel::InternalStrideB * stride_b,
+        const typename G::ElementA::ScaleFactorType ** ptr_sfa, typename G::Kernel::CollectiveMainloop::InternalLayoutSFA * layout_sfa,
+        const typename G::ElementB::ScaleFactorType ** ptr_sfb, typename G::Kernel::CollectiveMainloop::InternalLayoutSFB * layout_sfb,
+        typename G::ElementD ** ptr_d, typename G::Kernel::InternalStrideD * stride_d,
+        const ggml_cuda_cutlass_moe_weights wts, const int64_t a_stride, const int64_t sfa_stride, const uint8_t * b, const uint8_t * sfb) {
+    using namespace cute;
+    using Cfg = typename G::Kernel::CollectiveMainloop::Sm1xxBlkScaledConfig;
+
+    if (threadIdx.x == 0) {
+        int sum = 0;
+        for (int e = 0; e < n_experts; ++e) {
+            pbounds[e] = sum;
+            sum += GGML_PAD(bounds[e + 1] - bounds[e], 128);
+        }
+        pbounds[n_experts] = sum;
+    }
+    __syncthreads();
+
+    for (int g = threadIdx.x; g < nw*n_experts; g += blockDim.x) {
+        const int w = g / n_experts;
+        const int e = g % n_experts;
+        const int n = bounds[e + 1] - bounds[e];
+        problem[g]    = make_shape(m, n, k);
+        ptr_a[g]      = (const typename G::ElementA::DataType *) (wts.a[w] + e*a_stride);
+        stride_a[g]   = cutlass::make_cute_packed_stride(typename G::Kernel::InternalStrideA{}, {m, k, 1});
+        ptr_b[g]      = (const typename G::ElementB::DataType *) (b + (int64_t) bounds[e]*k);
+        stride_b[g]   = cutlass::make_cute_packed_stride(typename G::Kernel::InternalStrideB{}, {n, k, 1});
+        ptr_sfa[g]    = (const typename G::ElementA::ScaleFactorType *) (wts.sfa[w] + e*sfa_stride);
+        layout_sfa[g] = Cfg::tile_atom_to_shape_SFA(make_shape(m, n, k, 1));
+        ptr_sfb[g]    = (const typename G::ElementB::ScaleFactorType *) (sfb + (int64_t) pbounds[e]*(k/32));
+        layout_sfb[g] = Cfg::tile_atom_to_shape_SFB(make_shape(m, n, k, 1));
+        ptr_d[g]      = (typename G::ElementD *) (wts.d[w] + (int64_t) bounds[e]*m);
+        stride_d[g]   = cutlass::make_cute_packed_stride(typename G::Kernel::InternalStrideD{}, {m, n, 1});
+    }
+}
+
+// src1 rows of the sorted entries to MXFP8: 4 values per thread, entry blockIdx.y
+template <typename src_t>
+static __global__ void k_cutlass_moe_quantize(const char * __restrict__ src1, const int64_t nb11, const int32_t * __restrict__ ids_src1,
+        const int32_t * __restrict__ expert_of, const int32_t * __restrict__ bounds, const int32_t * __restrict__ pbounds,
+        uint8_t * __restrict__ q, uint8_t * __restrict__ sf, const int k) {
+    const int64_t j = blockIdx.y;
+    const int     e = expert_of[j];
+    if (e < 0) {
+        return;
+    }
+    const int  i     = 4*(blockIdx.x*blockDim.x + threadIdx.x);
+    const bool valid = i < k;
+
+    float v[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    if (valid) {
+        ggml_cuda_cutlass_load4((const src_t *) (src1 + ids_src1[j]*nb11) + i, v);
+    }
+    int e8;
+    const uint32_t q4 = ggml_cuda_cutlass_mxfp8_x4(v, e8);
+    if (valid) {
+        *(uint32_t *) (q + j*k + i) = q4;
+        if (threadIdx.x % 8 == 0) {
+            sf[(int64_t) pbounds[e]*(k/32) + ggml_cuda_cutlass_sf_index(j - bounds[e], i/32, k)] = (uint8_t) e8;
+        }
+    }
+}
+
+// the result columns of the sorted entries to dst: 4 values per thread, entry blockIdx.y
+static __global__ void k_cutlass_moe_scatter(const float * __restrict__ d, const int32_t * __restrict__ ids_dst, const int32_t * __restrict__ expert_of,
+        float * __restrict__ dst, const int m, const int n_expert_used, const int64_t s1, const int64_t s2) {
+    const int64_t j = blockIdx.y;
+    const int     i = 4*(blockIdx.x*blockDim.x + threadIdx.x);
+    if (expert_of[j] < 0 || i >= m) {
+        return;
+    }
+    const int c = ids_dst[j];
+    *(float4 *) (dst + (c / n_expert_used)*s2 + (c % n_expert_used)*s1 + i) = *(const float4 *) (d + j*m + i);
+}
+
+// The device memory of the group arrays of a grouped GEMM with ngroups groups, in one pool buffer.
+template <class G>
+struct ggml_cuda_cutlass_groups {
+    using Kern = typename G::Kernel;
+    ggml_cuda_pool_alloc<char> buf;
+    typename G::ProblemShape::UnderlyingProblemShape * problem;
+    const typename G::ElementA::DataType ** ptr_a;
+    typename Kern::InternalStrideA * stride_a;
+    const typename G::ElementB::DataType ** ptr_b;
+    typename Kern::InternalStrideB * stride_b;
+    const typename G::ElementA::ScaleFactorType ** ptr_sfa;
+    typename Kern::CollectiveMainloop::InternalLayoutSFA * layout_sfa;
+    const typename G::ElementB::ScaleFactorType ** ptr_sfb;
+    typename Kern::CollectiveMainloop::InternalLayoutSFB * layout_sfb;
+    typename G::ElementD ** ptr_d;
+    typename Kern::InternalStrideD * stride_d;
+
+    ggml_cuda_cutlass_groups(ggml_cuda_pool & pool, const int ngroups) : buf(pool) {
+        size_t off = 0;
+        auto carve = [&](auto *& p) {
+            off = GGML_PAD(off, 128);
+            const size_t o = off;
+            off += ngroups*sizeof(*p);
+            return o;
+        };
+        const size_t o_problem = carve(problem);
+        const size_t o_ptr_a = carve(ptr_a), o_stride_a = carve(stride_a);
+        const size_t o_ptr_b = carve(ptr_b), o_stride_b = carve(stride_b);
+        const size_t o_ptr_sfa = carve(ptr_sfa), o_layout_sfa = carve(layout_sfa);
+        const size_t o_ptr_sfb = carve(ptr_sfb), o_layout_sfb = carve(layout_sfb);
+        const size_t o_ptr_d = carve(ptr_d), o_stride_d = carve(stride_d);
+        char * base = buf.alloc(off);
+        problem    = (decltype(problem))    (base + o_problem);
+        ptr_a      = (decltype(ptr_a))      (base + o_ptr_a);
+        stride_a   = (decltype(stride_a))   (base + o_stride_a);
+        ptr_b      = (decltype(ptr_b))      (base + o_ptr_b);
+        stride_b   = (decltype(stride_b))   (base + o_stride_b);
+        ptr_sfa    = (decltype(ptr_sfa))    (base + o_ptr_sfa);
+        layout_sfa = (decltype(layout_sfa)) (base + o_layout_sfa);
+        ptr_sfb    = (decltype(ptr_sfb))    (base + o_ptr_sfb);
+        layout_sfb = (decltype(layout_sfb)) (base + o_layout_sfb);
+        ptr_d      = (decltype(ptr_d))      (base + o_ptr_d);
+        stride_d   = (decltype(stride_d))   (base + o_stride_d);
+    }
+};
+
+template <class G>
+static void ggml_cuda_cutlass_grouped_launch(CUfunction f, const ggml_cuda_cutlass_groups<G> & gr, const int ngroups,
+        ggml_cuda_pool & pool, const int device, cudaStream_t stream) {
+    using Kern = typename G::Kernel;
+
+    typename Kern::Arguments args;
+    args.mode          = cutlass::gemm::GemmUniversalMode::kGrouped;
+    args.problem_shape = {ngroups, gr.problem, nullptr};
+    args.mainloop      = {gr.ptr_a, gr.stride_a, gr.ptr_b, gr.stride_b, gr.ptr_sfa, gr.layout_sfa, gr.ptr_sfb, gr.layout_sfb};
+    decltype(args.epilogue.thread) fusion_args{};
+    fusion_args.alpha = 1.0f;
+    fusion_args.beta  = 0.0f;
+    args.epilogue = {fusion_args, nullptr, gr.stride_d, gr.ptr_d, gr.stride_d};
+    args.hw_info.device_id = device;
+    args.hw_info.sm_count  = ggml_cuda_info().devices[device].nsm;
+
+    GGML_ASSERT(Kern::can_implement(args));
+    ggml_cuda_pool_alloc<char> workspace(pool, std::max<size_t>(Kern::get_workspace_size(args), 1));
+    GGML_ASSERT(Kern::initialize_workspace(args, workspace.get(), stream) == cutlass::Status::kSuccess);
+    typename Kern::Params params = Kern::to_underlying_arguments(args, workspace.get());
+
+    const dim3 grid  = Kern::get_grid_shape(params);
+    const dim3 block = Kern::get_block_shape();
+    void * kargs[] = { &params };
+    CU_CHECK(cuLaunchKernel(f, grid.x, grid.y, grid.z, block.x, block.y, block.z, Kern::SharedStorageSize, (CUstream) stream, kargs, nullptr));
+}
+
+static int ggml_cuda_cutlass_moe_min_batch() {
+    static const int v = ggml_cuda_cutlass_getenv("GGML_CUDA_CUTLASS_MOE_MIN_BATCH", 512);
+    return v;
+}
+
+bool ggml_cuda_cutlass_should_use_mul_mat_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
+    const int device = ggml_cuda_get_device();
+    if (!ggml_cuda_cutlass_available(device)) {
+        return false;
+    }
+    if (src0->type != GGML_TYPE_MXFP6_E2M3 || !ggml_cuda_wl_is_split(src0) || src0->ne[3] != 1 || src0->ne[0] % 128 != 0 || src0->ne[1] % 128 != 0) {
+        return false;
+    }
+    if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || src1->nb[0] != ggml_type_size(src1->type) ||
+            src1->ne[3] != 1 || src1->nb[1] % 16 != 0 || !ggml_cuda_is_aligned(src1, 16)) {
+        return false;
+    }
+    if (ids->type != GGML_TYPE_I32 || ids->nb[0] != ggml_type_size(ids->type)) {
+        return false;
+    }
+    if (dst->type != GGML_TYPE_F32 || !ggml_is_contiguous(dst) || ggml_prec_get_src(dst, 1) != GGML_PREC_UNDEFINED) {
+        return false;
+    }
+    return ids->ne[1] >= ggml_cuda_cutlass_moe_min_batch();
+}
+
+void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+        ggml_tensor * dst) {
+    const int64_t m          = src0->ne[1];
+    const int64_t k          = src0->ne[0];
+    const int64_t n_experts  = src0->ne[2];
+    const int64_t n_used     = ids->ne[0];
+    const int64_t n_tokens   = ids->ne[1];
+    const int64_t n_entries  = n_used*n_tokens;
+
+    const int device = ctx.device;
+    cudaStream_t stream = ctx.stream();
+    ggml_cuda_pool & pool = ctx.pool();
+
+    // sort the entries by expert, zero the dst rows of skipped slots
+    const int tile_width = 128;
+    ggml_cuda_pool_alloc<int32_t> ids_src1(pool, n_entries);
+    ggml_cuda_pool_alloc<int32_t> ids_dst(pool, n_entries);
+    ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(pool, (n_entries + tile_width - 1)/tile_width + n_experts);
+    const int si1  = ids->nb[1] / ggml_type_size(ids->type);
+    const int sis1 = src1->nb[2] / src1->nb[1];
+    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+        n_experts, n_tokens, n_used, src1->ne[1], tile_width, si1, sis1, /*write_inverse =*/ false,
+        (float *) dst->data, m, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float), stream);
+
+    ggml_cuda_pool_alloc<int32_t> expert_of(pool, n_entries);
+    ggml_cuda_pool_alloc<int32_t> bounds(pool, n_experts + 1);
+    ggml_cuda_pool_alloc<int32_t> pbounds(pool, n_experts + 1);
+    k_cutlass_moe_bounds<<<(n_entries + 255)/256, 256, 0, stream>>>((const int32_t *) ids->data, ids_dst.get(), expert_of.get(), bounds.get(),
+        n_entries, n_used, si1, n_experts);
+    CUDA_CHECK(cudaGetLastError());
+
+    // few tokens per expert on average: narrower tiles
+    const bool narrow = n_entries < 48*n_experts;
+    using G64 = ggml_cutlass_mx::W6A8_G_128x64;
+    using G32 = ggml_cutlass_mx::W6A8_G_128x32;
+
+    // B: the sorted src1 rows (with room for the skipped ones), its scales with every expert padded to 128 rows
+    ggml_cuda_pool_alloc<uint8_t> b_q(pool, n_entries*k);
+    ggml_cuda_pool_alloc<uint8_t> b_sf(pool, (n_entries + 128*n_experts)*(k/32));
+    ggml_cuda_pool_alloc<float>   d_sorted(pool, n_entries*m);
+
+    // A: the scales of all experts in the CUTLASS layout
+    const int64_t sfa_stride = m*(k/32);
+    ggml_cuda_pool_alloc<uint8_t> a_sf(pool, n_experts*sfa_stride);
+    ggml_cuda_cutlass_retile_sf((const uint8_t *) ggml_cuda_wl_scales(src0), a_sf.get(), m, k, stream, n_experts, src0->nb[2], sfa_stride);
+
+    ggml_cuda_cutlass_moe_weights wts = {};
+    wts.a[0]   = (const char *) src0->data;
+    wts.sfa[0] = a_sf.get();
+    wts.d[0]   = d_sorted.get();
+
+    auto run = [&](auto gemm_tag, CUfunction f) {
+        using G = decltype(gemm_tag);
+        ggml_cuda_cutlass_groups<G> gr(pool, n_experts);
+        k_cutlass_moe_args<G><<<1, 256, 0, stream>>>(bounds.get(), pbounds.get(), n_experts, 1, m, k,
+            gr.problem, gr.ptr_a, gr.stride_a, gr.ptr_b, gr.stride_b, gr.ptr_sfa, gr.layout_sfa, gr.ptr_sfb, gr.layout_sfb, gr.ptr_d, gr.stride_d,
+            wts, src0->nb[2], sfa_stride, b_q.get(), b_sf.get());
+        CUDA_CHECK(cudaGetLastError());
+
+        const int block_size = 256;
+        const dim3 num_blocks((k/4 + block_size - 1) / block_size, n_entries);
+        if (src1->type == GGML_TYPE_F32) {
+            k_cutlass_moe_quantize<float><<<num_blocks, block_size, 0, stream>>>((const char *) src1->data, src1->nb[1], ids_src1.get(),
+                expert_of.get(), bounds.get(), pbounds.get(), b_q.get(), b_sf.get(), k);
+        } else {
+            k_cutlass_moe_quantize<nv_bfloat16><<<num_blocks, block_size, 0, stream>>>((const char *) src1->data, src1->nb[1], ids_src1.get(),
+                expert_of.get(), bounds.get(), pbounds.get(), b_q.get(), b_sf.get(), k);
+        }
+        CUDA_CHECK(cudaGetLastError());
+
+        ggml_cuda_cutlass_grouped_launch<G>(f, gr, n_experts, pool, device, stream);
+    };
+    const cutlass_mx_module & mod = ggml_cuda_cutlass_get_module(device);
+    if (ggml_cuda_cutlass_debug()) {
+        GGML_LOG_INFO("%s: %s [%lld x %lld] x %lld experts, %lld entries, tile 128x%d\n", __func__, src0->name, (long long) m, (long long) k,
+            (long long) n_experts, (long long) n_entries, narrow ? 32 : 64);
+    }
+    if (narrow) {
+        run(G32{}, mod.w6a8_g_128x32);
+    } else {
+        run(G64{}, mod.w6a8_g_128x64);
+    }
+
+    const int block_size = 256;
+    const dim3 num_blocks((m/4 + block_size - 1) / block_size, n_entries);
+    k_cutlass_moe_scatter<<<num_blocks, block_size, 0, stream>>>(d_sorted.get(), ids_dst.get(), expert_of.get(), (float *) dst->data, m, n_used,
+        dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -271,6 +604,17 @@ void ggml_cuda_cutlass_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tenso
 bool ggml_cuda_cutlass_available(int device) {
     GGML_UNUSED(device);
     return false;
+}
+
+bool ggml_cuda_cutlass_should_use_mul_mat_id(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids, const ggml_tensor * dst) {
+    GGML_UNUSED_VARS(src0, src1, ids, dst);
+    return false;
+}
+
+void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+        ggml_tensor * dst) {
+    GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
+    GGML_ABORT("built without GGML_CUDA_CUTLASS");
 }
 
 bool ggml_cuda_cutlass_should_use_mul_mat(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {

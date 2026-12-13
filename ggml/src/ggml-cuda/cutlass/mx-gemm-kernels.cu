@@ -11,3 +11,5 @@
 
 GGML_CUTLASS_MX_KERNEL(ggml_cutlass_w6a8_128x128, ggml_cutlass_mx::W6A8_128x128)
 GGML_CUTLASS_MX_KERNEL(ggml_cutlass_w6a8_128x64,  ggml_cutlass_mx::W6A8_128x64)
+GGML_CUTLASS_MX_KERNEL(ggml_cutlass_w6a8_g_128x64, ggml_cutlass_mx::W6A8_G_128x64)
+GGML_CUTLASS_MX_KERNEL(ggml_cutlass_w6a8_g_128x32, ggml_cutlass_mx::W6A8_G_128x32)

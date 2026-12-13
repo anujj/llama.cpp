@@ -2582,6 +2582,12 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         fusion.prec_src1 = ggml_prec_get_src(dst, 1);
     }
 
+    // large batches of MX experts in the split layout: one CUTLASS grouped GEMM
+    if (ggml_cuda_cutlass_should_use_mul_mat_id(src0, src1, ids, dst)) {
+        ggml_cuda_cutlass_mul_mat_id(ctx, src0, src1, ids, dst);
+        return false;
+    }
+
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
     if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
