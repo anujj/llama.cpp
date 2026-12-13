@@ -1,0 +1,14 @@
+#pragma once
+
+#include "common.cuh"
+
+// CUTLASS block-scaled GEMMs for large batches (GGML_CUDA_CUTLASS build option, off at run time with GGML_CUDA_CUTLASS=0):
+// MX weights in the split layout of the weight-layout buffer type (weight-layout.cuh) times activations quantized to MXFP8.
+
+// whether the CUTLASS kernels can run on the device: built in, sm_120 or sm_121, not turned off
+bool ggml_cuda_cutlass_available(int device);
+
+// whether a MUL_MAT goes to CUTLASS
+bool ggml_cuda_cutlass_should_use_mul_mat(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
+
+void ggml_cuda_cutlass_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);

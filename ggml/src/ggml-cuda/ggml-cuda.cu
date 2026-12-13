@@ -25,6 +25,7 @@
 #include "ggml-cuda/cpy.cuh"
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
+#include "ggml-cuda/cutlass-mx.cuh"
 #include "ggml-cuda/diag.cuh"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
@@ -2463,6 +2464,12 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     const int cc        = ggml_cuda_info().devices[ctx.device].cc;
     const int warp_size = ggml_cuda_info().devices[ctx.device].warp_size;
+
+    // large batches of MX weights in the split layout: CUTLASS block-scaled GEMM
+    if (ggml_cuda_cutlass_should_use_mul_mat(src0, src1, dst)) {
+        ggml_cuda_cutlass_mul_mat(ctx, src0, src1, dst);
+        return false;
+    }
 
     // from a per-type number of src1 columns up to 24, few-row MMQ is faster than MMVF (F8_E4M3), MMVQ and MMQ
     const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, nullptr, dst, cc);
@@ -5115,6 +5122,12 @@ static ggml_backend_feature * ggml_backend_cuda_get_features(ggml_backend_reg_t 
         }
         if (has_fp4) {
             features.push_back({ "BLACKWELL_NATIVE_FP4", "1"});
+        }
+        for (int id = 0; id < info.device_count; ++id) {
+            if (ggml_cuda_cutlass_available(id)) {
+                features.push_back({ "CUTLASS_MX", "1"});
+                break;
+            }
         }
     }
 

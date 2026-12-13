@@ -1238,6 +1238,12 @@ static bool op_filter_entry_matches(std::string_view entry, std::string_view op_
 
 // GGML_TEST_WEIGHT_BUFT=extra: the weights of the mat-mul tests go to the first extra buffer type of the device
 // (e.g. the CUDA weight-layout buffer), where every op that reads them supports that buffer type
+// smallest batch of the CUDA CUTLASS GEMMs, see ggml-cuda/cutlass-mx.cu
+static int64_t test_cutlass_min_batch() {
+    const char * s = getenv("GGML_CUDA_CUTLASS_MIN_BATCH");
+    return s ? atoll(s) : 128;
+}
+
 static bool test_weight_buft_extra() {
     static const bool enabled = [] {
         const char * env = getenv("GGML_TEST_WEIGHT_BUFT");
@@ -7077,6 +7083,10 @@ struct test_mul_mat : public test_case {
         // src1 is converted to FP8 (cuBLASLt) only above 8 columns, MMVF (F32) and few-row MMQ (FP16) keep it precise
         if (type_a == GGML_TYPE_F8_E4M3 && backend_has_feature(backend, "NATIVE_FP8")) {
             return n > 8 ? 5e-3 : 1e-4;
+        }
+        // MX weights in the split layout go to CUTLASS for large batches, which quantizes src1 to MXFP8
+        if (type_a == GGML_TYPE_MXFP6_E2M3 && test_weight_buft_extra() && n >= test_cutlass_min_batch() && backend_has_feature(backend, "CUTLASS_MX")) {
+            return 5e-3;
         }
         return max_nmse_err();
     }
