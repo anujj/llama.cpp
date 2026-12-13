@@ -1,6 +1,7 @@
 #include "fusion.cuh"
 #include "graph.cuh"
 #include "binbcast.cuh"
+#include "cutlass-mx.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
@@ -825,14 +826,15 @@ static bool ggml_cuda_topk_moe_fusion(const struct ggml_cgraph * cgraph, int nod
 }
 
 // returns whether the write (out) nodes overwrite the read nodes in operation
-// may_alias is a src that the fused kernel reads completely before it writes over it,
-// a contiguous src with the same type, data and size as may_alias (e.g. a reshape of it) is skipped too
+// may_alias and may_alias2 are srcs that the fused kernel reads completely before it writes over them,
+// a contiguous src with the same type, data and size as one of them (e.g. a reshape of it) is skipped too
 static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
                                                  const int           node_idx,
                                                  const int           node_count,
                                                  const int *         out_nodes,
                                                  const int           out_count,
-                                                 const ggml_tensor * may_alias = nullptr) {
+                                                 const ggml_tensor * may_alias = nullptr,
+                                                 const ggml_tensor * may_alias2 = nullptr) {
     auto nodes_overlap = [&](const ggml_tensor * a, const ggml_tensor * b) {
         const int64_t a_start = (int64_t) a->data;
         const int64_t a_end   = a_start + ggml_backend_buft_get_alloc_size(a->buffer->buft, a);
@@ -860,9 +862,11 @@ static bool ggml_cuda_check_fusion_memory_ranges(const ggml_cgraph * cgraph,
             for (int src_idx = 0; src_idx < GGML_MAX_SRC; ++src_idx) {
                 const ggml_tensor * src = cgraph->nodes[j]->src[src_idx];
 
-                if (!src || src->op == GGML_OP_NONE || src == may_alias ||
-                    (may_alias && src->data == may_alias->data && src->type == may_alias->type &&
-                     ggml_nbytes(src) == ggml_nbytes(may_alias) && ggml_is_contiguous(src) && ggml_is_contiguous(may_alias))) {
+                const auto is_alias = [src](const ggml_tensor * a) {
+                    return a && (src == a || (src->data == a->data && src->type == a->type &&
+                        ggml_nbytes(src) == ggml_nbytes(a) && ggml_is_contiguous(src) && ggml_is_contiguous(a)));
+                };
+                if (!src || src->op == GGML_OP_NONE || is_alias(may_alias) || is_alias(may_alias2)) {
                     continue;
                 }
 
@@ -2691,6 +2695,26 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
             fusion.shared_dst = shared;
             ggml_cuda_mul_mat_vec_q(*cuda_ctx, up->src[0], up->src[1], up->src[2], routed, &fusion);
             return 5;
+        }
+    }
+
+    // MUL_MAT_ID through CUTLASS whose result only feeds the MoE weighted reduction: the reduction reads the sorted result columns
+    if (node->op == GGML_OP_MUL_MAT_ID && i + 1 < cgraph->n_nodes && cgraph->nodes[i + 1]->op == GGML_OP_MUL &&
+            ggml_cuda_cutlass_should_use_mul_mat_id(node->src[0], node->src[1], node->src[2], node)) {
+        ggml_cuda_moe_weighted_reduction_match match;
+        if (ggml_cuda_match_moe_weighted_reduction(cgraph, i + 1, match) && match.experts == node) {
+            const int node_count = match.node_count + 1;
+            std::vector<ggml_op> ops(node_count);
+            for (int k = 0; k < node_count; ++k) {
+                ops[k] = cgraph->nodes[i + k]->op;
+            }
+            const int output_idx = i + node_count - 1;
+            // src1 and the ids of the MUL_MAT_ID are read completely (sorted copy of src1) before the reduction writes dst
+            if (ggml_can_fuse_subgraph(cgraph, i, node_count, ops.data(), &output_idx, 1) &&
+                    ggml_cuda_check_fusion_memory_ranges(cgraph, i, node_count, &output_idx, 1, node->src[1], node->src[2])) {
+                ggml_cuda_cutlass_mul_mat_id_weighted_sum(*cuda_ctx, node, match.expert_scale, match.weights, match.dst);
+                return node_count - 1;
+            }
         }
     }
 

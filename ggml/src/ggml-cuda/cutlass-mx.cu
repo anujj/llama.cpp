@@ -233,13 +233,15 @@ static void ggml_cuda_cutlass_retile_sf(const uint8_t * s, uint8_t * sf, const i
 // the skipped slots first, then the experts in ascending order), src1 is gathered and quantized in that order, and the result
 // columns are put back into dst.
 
-// the expert of each sorted entry (-1: skipped slot) and the first entry of each expert, bounds[n_experts] = n_entries
+// the expert of each sorted entry (-1: skipped slot), the sorted entry of each (token, slot) and the first entry of each expert,
+// bounds[n_experts] = n_entries
 static __global__ void k_cutlass_moe_bounds(const int32_t * __restrict__ ids, const int32_t * __restrict__ ids_dst, int32_t * __restrict__ expert_of,
-        int32_t * __restrict__ bounds, const int n_entries, const int n_expert_used, const int si1, const int n_experts) {
+        int32_t * __restrict__ inv, int32_t * __restrict__ bounds, const int n_entries, const int n_expert_used, const int si1, const int n_experts) {
     const int j = blockIdx.x*blockDim.x + threadIdx.x;
     if (j >= n_entries) {
         return;
     }
+    inv[ids_dst[j]] = j;
     auto expert = [&](const int jj) {
         const int c = ids_dst[jj];
         return max(ids[(c / n_expert_used)*si1 + c % n_expert_used], -1);
@@ -346,6 +348,32 @@ static __global__ void k_cutlass_moe_scatter(const float * __restrict__ d, const
     *(float4 *) (dst + (c / n_expert_used)*s2 + (c % n_expert_used)*s1 + i) = *(const float4 *) (d + j*m + i);
 }
 
+// dst = sum over the slots of (result * expert_scale) * weights, from the sorted results: 4 values per thread, token blockIdx.y
+static __global__ void k_cutlass_moe_weighted_sum(const float * __restrict__ d, const int32_t * __restrict__ inv, const int32_t * __restrict__ expert_of,
+        const float * __restrict__ expert_scale, const float * __restrict__ weights, float * __restrict__ dst, const int m, const int n_expert_used) {
+    const int64_t token = blockIdx.y;
+    const int     i     = 4*(blockIdx.x*blockDim.x + threadIdx.x);
+    if (i >= m) {
+        return;
+    }
+    float4 sum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int slot = 0; slot < n_expert_used; ++slot) {
+        const int64_t row = token*n_expert_used + slot;
+        const int     j   = inv[row];
+        if (expert_of[j] < 0) {
+            continue; // a skipped slot adds zero
+        }
+        const float  scale = expert_scale ? expert_scale[row] : 1.0f;
+        const float  w     = weights[row];
+        const float4 v     = *(const float4 *) (d + (int64_t) j*m + i);
+        sum.x += (v.x*scale)*w;
+        sum.y += (v.y*scale)*w;
+        sum.z += (v.z*scale)*w;
+        sum.w += (v.w*scale)*w;
+    }
+    *(float4 *) (dst + token*m + i) = sum;
+}
+
 // The device memory of the group arrays of a grouped GEMM with ngroups groups, in one pool buffer.
 template <class G>
 struct ggml_cuda_cutlass_groups {
@@ -445,8 +473,19 @@ bool ggml_cuda_cutlass_should_use_mul_mat_id(const ggml_tensor * src0, const ggm
     return ids->ne[1] >= ggml_cuda_cutlass_moe_min_batch();
 }
 
-void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
-        ggml_tensor * dst) {
+// the result columns of a MUL_MAT_ID through the grouped GEMM, in the order of the sorted entries
+struct ggml_cuda_cutlass_moe_result {
+    ggml_cuda_pool_alloc<int32_t> ids_dst;
+    ggml_cuda_pool_alloc<int32_t> expert_of;
+    ggml_cuda_pool_alloc<int32_t> inv;
+    ggml_cuda_pool_alloc<float>   d;
+
+    explicit ggml_cuda_cutlass_moe_result(ggml_cuda_pool & pool) : ids_dst(pool), expert_of(pool), inv(pool), d(pool) {}
+};
+
+// dst: the MUL_MAT_ID result, only the rows of skipped slots are written (zeros)
+static void ggml_cuda_cutlass_moe_gemm(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+        ggml_tensor * dst, ggml_cuda_cutlass_moe_result & res) {
     const int64_t m          = src0->ne[1];
     const int64_t k          = src0->ne[0];
     const int64_t n_experts  = src0->ne[2];
@@ -458,22 +497,26 @@ void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_te
     cudaStream_t stream = ctx.stream();
     ggml_cuda_pool & pool = ctx.pool();
 
+    // the pool frees in reverse order of allocation: the result first, it outlives the temporary buffers
+    res.ids_dst.alloc(n_entries);
+    res.expert_of.alloc(n_entries);
+    res.inv.alloc(n_entries);
+    res.d.alloc(n_entries*m);
+
     // sort the entries by expert, zero the dst rows of skipped slots
     const int tile_width = 128;
     ggml_cuda_pool_alloc<int32_t> ids_src1(pool, n_entries);
-    ggml_cuda_pool_alloc<int32_t> ids_dst(pool, n_entries);
     ggml_cuda_pool_alloc<ggml_cuda_mm_id_tile_spec> tile_spec(pool, (n_entries + tile_width - 1)/tile_width + n_experts);
     const int si1  = ids->nb[1] / ggml_type_size(ids->type);
     const int sis1 = src1->nb[2] / src1->nb[1];
-    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
+    ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), res.ids_dst.get(), tile_spec.get(),
         n_experts, n_tokens, n_used, src1->ne[1], tile_width, si1, sis1, /*write_inverse =*/ false,
         (float *) dst->data, m, dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float), stream);
 
-    ggml_cuda_pool_alloc<int32_t> expert_of(pool, n_entries);
     ggml_cuda_pool_alloc<int32_t> bounds(pool, n_experts + 1);
     ggml_cuda_pool_alloc<int32_t> pbounds(pool, n_experts + 1);
-    k_cutlass_moe_bounds<<<(n_entries + 255)/256, 256, 0, stream>>>((const int32_t *) ids->data, ids_dst.get(), expert_of.get(), bounds.get(),
-        n_entries, n_used, si1, n_experts);
+    k_cutlass_moe_bounds<<<(n_entries + 255)/256, 256, 0, stream>>>((const int32_t *) ids->data, res.ids_dst.get(), res.expert_of.get(), res.inv.get(),
+        bounds.get(), n_entries, n_used, si1, n_experts);
     CUDA_CHECK(cudaGetLastError());
 
     // few tokens per expert on average: narrower tiles
@@ -484,7 +527,6 @@ void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_te
     // B: the sorted src1 rows (with room for the skipped ones), its scales with every expert padded to 128 rows
     ggml_cuda_pool_alloc<uint8_t> b_q(pool, n_entries*k);
     ggml_cuda_pool_alloc<uint8_t> b_sf(pool, (n_entries + 128*n_experts)*(k/32));
-    ggml_cuda_pool_alloc<float>   d_sorted(pool, n_entries*m);
 
     // A: the scales of all experts in the CUTLASS layout
     const int64_t sfa_stride = m*(k/32);
@@ -494,7 +536,7 @@ void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_te
     ggml_cuda_cutlass_moe_weights wts = {};
     wts.a[0]   = (const char *) src0->data;
     wts.sfa[0] = a_sf.get();
-    wts.d[0]   = d_sorted.get();
+    wts.d[0]   = res.d.get();
 
     auto run = [&](auto gemm_tag, CUfunction f) {
         using G = decltype(gemm_tag);
@@ -508,10 +550,10 @@ void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_te
         const dim3 num_blocks((k/4 + block_size - 1) / block_size, n_entries);
         if (src1->type == GGML_TYPE_F32) {
             k_cutlass_moe_quantize<float><<<num_blocks, block_size, 0, stream>>>((const char *) src1->data, src1->nb[1], ids_src1.get(),
-                expert_of.get(), bounds.get(), pbounds.get(), b_q.get(), b_sf.get(), k);
+                res.expert_of.get(), bounds.get(), pbounds.get(), b_q.get(), b_sf.get(), k);
         } else {
             k_cutlass_moe_quantize<nv_bfloat16><<<num_blocks, block_size, 0, stream>>>((const char *) src1->data, src1->nb[1], ids_src1.get(),
-                expert_of.get(), bounds.get(), pbounds.get(), b_q.get(), b_sf.get(), k);
+                res.expert_of.get(), bounds.get(), pbounds.get(), b_q.get(), b_sf.get(), k);
         }
         CUDA_CHECK(cudaGetLastError());
 
@@ -527,11 +569,43 @@ void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_te
     } else {
         run(G64{}, mod.w6a8_g_128x64);
     }
+}
 
+void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
+        ggml_tensor * dst) {
+    ggml_cuda_cutlass_moe_result res(ctx.pool());
+    ggml_cuda_cutlass_moe_gemm(ctx, src0, src1, ids, dst, res);
+
+    const int64_t m         = src0->ne[1];
+    const int64_t n_used    = ids->ne[0];
+    const int64_t n_entries = n_used*ids->ne[1];
     const int block_size = 256;
     const dim3 num_blocks((m/4 + block_size - 1) / block_size, n_entries);
-    k_cutlass_moe_scatter<<<num_blocks, block_size, 0, stream>>>(d_sorted.get(), ids_dst.get(), expert_of.get(), (float *) dst->data, m, n_used,
+    k_cutlass_moe_scatter<<<num_blocks, block_size, 0, ctx.stream()>>>(res.d.get(), res.ids_dst.get(), res.expert_of.get(), (float *) dst->data, m, n_used,
         dst->nb[1]/sizeof(float), dst->nb[2]/sizeof(float));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_cutlass_mul_mat_id_weighted_sum(ggml_backend_cuda_context & ctx, ggml_tensor * mmid,
+        const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst) {
+    const ggml_tensor * src0 = mmid->src[0];
+    const ggml_tensor * ids  = mmid->src[2];
+    if (ggml_cuda_cutlass_debug()) {
+        GGML_LOG_INFO("%s: %s with the weighted sum into %s\n", __func__, mmid->name, dst->name);
+    }
+    ggml_cuda_cutlass_moe_result res(ctx.pool());
+    ggml_cuda_cutlass_moe_gemm(ctx, src0, mmid->src[1], ids, mmid, res);
+
+    GGML_ASSERT(weights->type == GGML_TYPE_F32 && ggml_is_contiguous(weights));
+    GGML_ASSERT(expert_scale == nullptr || (expert_scale->type == GGML_TYPE_F32 && ggml_is_contiguous(expert_scale)));
+    GGML_ASSERT(dst->type == GGML_TYPE_F32 && ggml_is_contiguous(dst));
+
+    const int64_t m        = src0->ne[1];
+    const int64_t n_tokens = ids->ne[1];
+    const int block_size = 256;
+    const dim3 num_blocks((m/4 + block_size - 1) / block_size, n_tokens);
+    k_cutlass_moe_weighted_sum<<<num_blocks, block_size, 0, ctx.stream()>>>(res.d.get(), res.inv.get(), res.expert_of.get(),
+        expert_scale ? (const float *) expert_scale->data : nullptr, (const float *) weights->data, (float *) dst->data, m, ids->ne[0]);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -614,6 +688,12 @@ bool ggml_cuda_cutlass_should_use_mul_mat_id(const ggml_tensor * src0, const ggm
 void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         ggml_tensor * dst) {
     GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
+    GGML_ABORT("built without GGML_CUDA_CUTLASS");
+}
+
+void ggml_cuda_cutlass_mul_mat_id_weighted_sum(ggml_backend_cuda_context & ctx, ggml_tensor * mmid,
+        const ggml_tensor * expert_scale, const ggml_tensor * weights, ggml_tensor * dst) {
+    GGML_UNUSED_VARS(ctx, mmid, expert_scale, weights, dst);
     GGML_ABORT("built without GGML_CUDA_CUTLASS");
 }
 

@@ -7662,6 +7662,26 @@ struct test_mul_mat_id_block_exp : public test_mul_mat_id {
     }
 };
 
+// MUL_MAT_ID followed by the MoE weighted reduction over the slots, as in an MoE FFN (CUDA fuses both for MX experts through CUTLASS)
+struct test_mul_mat_id_reduce : public test_mul_mat_id {
+    using test_mul_mat_id::test_mul_mat_id;
+    std::string vars() override { return test_mul_mat_id::vars() + ",reduce=1"; }
+    bool run_whole_graph() override { return true; }
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * experts = test_mul_mat_id::build_graph(ctx);
+        ggml_tensor * weights = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, experts->ne[1], experts->ne[2]);
+        ggml_set_name(weights, "router_weights");
+        ggml_tensor * weighted = ggml_mul(ctx, experts, weights);
+        ggml_tensor * out = nullptr;
+        for (int64_t slot = 0; slot < experts->ne[1]; ++slot) {
+            ggml_tensor * view = ggml_view_2d(ctx, weighted, experts->ne[0], experts->ne[2], weighted->nb[2], slot*weighted->nb[1]);
+            out = out ? ggml_add(ctx, out, view) : view;
+        }
+        ggml_set_name(out, "moe_reduce");
+        return out;
+    }
+};
+
 // MUL_MAT_ID with all slots skipped, the result is all zeros
 struct test_mul_mat_id_skip_all : public test_mul_mat_id {
     using test_mul_mat_id::test_mul_mat_id;
@@ -14912,6 +14932,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, false, 2048, n, 512));
     }
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_BF16, 16, 4, true, 512, 13, 2048));
+    // MoE down projection and the weighted reduction, below and above the CUDA CUTLASS batch, with skipped slots
+    for (int64_t n : {64, 512, 600}) {
+        test_cases.emplace_back(new test_mul_mat_id_reduce(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, true, 2048, n, 512));
+    }
+    test_cases.emplace_back(new test_mul_mat_id_reduce(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, true, 2048, 512, 512, 0, false, true));
     for (int64_t n : {1, 4, 8, 16, 24, 512}) {
         test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 1000, n, 2048, {1, 1}, {1, 1}));
         test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32,  512, n, 2304, {1, 1}, {1, 1}));
