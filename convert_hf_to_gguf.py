@@ -165,6 +165,10 @@ def parse_args() -> argparse.Namespace:
         "--fp8-as-q8", action="store_true",
         help="Store tensors dequantized from FP8 as Q8_0 instead of BF16/F16.",
     )
+    parser.add_argument(
+        "--mxfp6-as-q8", action="store_true",
+        help="Store MXFP6 (E2M3) weights as Q8_0 instead of MXFP6_E2M3. The conversion is exact (E2M3 x 8 is an int8, the E8M0 scale an FP16).",
+    )
 
     parser.add_argument(
         "--fuse-qkv", action="store_true",
@@ -323,6 +327,7 @@ def main() -> None:
                                      target_model_dir=Path(args.target_model_dir) if args.target_model_dir else None,
                                      fuse_gate_up_exps=args.fuse_gate_up_exps,
                                      fp8_as_q8=args.fp8_as_q8,
+                                     mxfp6_as_q8=args.mxfp6_as_q8,
                                      fuse_qkv=args.fuse_qkv,
                                      ple_only=args.ple_only, no_ple=args.no_ple,
                                      )

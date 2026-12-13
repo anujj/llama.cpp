@@ -260,7 +260,9 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // GGML_TYPE_MXFP8_E4M3 = 44, reserved for the MXFP8 type (ggml-org/llama.cpp#26157)
+        GGML_TYPE_MXFP6_E2M3 = 45, // MXFP6 E2M3 (1 block, E8M0 scale)
+        GGML_TYPE_COUNT   = 46,
     };
 
     // [TAG_GGML_PREC]
@@ -317,6 +319,8 @@ extern "C" {
         GGML_FTYPE_MOSTLY_Q1_0    = 27, // except 1d tensors
         GGML_FTYPE_MOSTLY_Q2_0    = 28, // except 1d tensors
         GGML_FTYPE_MOSTLY_F8_E4M3 = 29, // except 1d tensors
+        // GGML_FTYPE_MOSTLY_MXFP8_E4M3 = 30, reserved (ggml-org/llama.cpp#26157)
+        GGML_FTYPE_MOSTLY_MXFP6_E2M3 = 31, // except 1d tensors
     };
 
     // available tensor operations:

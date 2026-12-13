@@ -3167,6 +3167,7 @@ ggml_type llama_ftype_get_default_type(const llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q2_0: return GGML_TYPE_Q2_0;
 
         case LLAMA_FTYPE_MOSTLY_MXFP4_MOE: return GGML_TYPE_MXFP4;
+        case LLAMA_FTYPE_MOSTLY_MXFP6_E2M3: return GGML_TYPE_MXFP6_E2M3;
 
         // K-quants
         case LLAMA_FTYPE_MOSTLY_Q2_K_S:

@@ -149,24 +149,19 @@ class Qwen2MoeModel(TextModel):
 
             self._experts[bid][name] = data_torch
 
-            if len(self._experts[bid]) >= n_experts * 3:
-                # merge the experts into a single 3d tensor
-                for w_name in ["down_proj", "gate_proj", "up_proj"]:
-                    datas: list[Tensor] = []
+            # merge the experts of each projection into a single 3d tensor once all of them are in
+            # (a projection can be exported elsewhere, e.g. NVFP4 gate/up next to MXFP6 down)
+            for w_name in ["down_proj", "gate_proj", "up_proj"]:
+                enames = [f"model.layers.{bid}.mlp.experts.{xid}.{w_name}.weight" for xid in range(n_experts)]
+                if not all(ename in self._experts[bid] for ename in enames):
+                    continue
 
-                    for xid in range(n_experts):
-                        ename = f"model.layers.{bid}.mlp.experts.{xid}.{w_name}.weight"
-                        datas.append(self._experts[bid][ename])
-                        del self._experts[bid][ename]
+                data_torch = torch.stack([self._experts[bid].pop(ename) for ename in enames], dim=0)
 
-                    data_torch = torch.stack(datas, dim=0)
+                merged_name = f"model.layers.{bid}.mlp.experts.{w_name}.weight"
 
-                    merged_name = f"model.layers.{bid}.mlp.experts.{w_name}.weight"
-
-                    yield from super().modify_tensors(data_torch, merged_name, bid)
-                return
-            else:
-                return
+                yield from super().modify_tensors(data_torch, merged_name, bid)
+            return
 
         yield from super().modify_tensors(data_torch, name, bid)
 

@@ -135,7 +135,8 @@ class ModelBase:
                  fuse_gate_up_exps: bool = False,
                  fp8_as_q8: bool = False,
                  fuse_qkv: bool = False,
-                 ple_only: bool = False, no_ple: bool = False):
+                 ple_only: bool = False, no_ple: bool = False,
+                 mxfp6_as_q8: bool = False):
         if type(self) is ModelBase or \
                 type(self) is TextModel or \
                 type(self) is MmprojModel:
@@ -189,6 +190,12 @@ class ModelBase:
         self._preserve_fp8 = ftype == gguf.LlamaFileType.GUESSED and not fp8_as_q8
         self._fp8_dequantized: set[str] = set()
         self._fp8_e4m3_preserved: set[str] = set()
+        # MXFP6 E2M3 weights travel through modify_tensors() as int16 (6-bit code | E8M0 scale << 8), one per value,
+        # so reorders and expert stacks work on the logical shape; they are repacked into blocks when written
+        self._mxfp6_as_q8 = mxfp6_as_q8
+        self._mxfp6_source: set[str] = set()
+        # output tensors whose data is already in the final block layout (e.g. the chunked PLE table)
+        self._raw_tensor_qtype: dict[str, gguf.GGMLQuantizationType] = {}
 
         # Apply heuristics to figure out typical tensor encoding based on first tensor's dtype
         # NOTE: can't use field "torch_dtype" in config.json, because some finetunes lie.
@@ -398,6 +405,9 @@ class ModelBase:
                 return data / scale.float()
 
             def dequant_simple(weight: Tensor, scale: Tensor, block_size: Sequence[int] | None = None) -> Tensor:
+                if block_size is None and self._is_mx_block_scale(weight, scale):
+                    # OCP MX (e.g. ModelOpt MXFP8): one E8M0 scale per 32 values along the last dimension
+                    block_size = (32,)
                 if scale.dtype == torch.uint8:
                     # E8M0 exponent stored as raw bytes (MXFP8)
                     scale = (scale.float() - 127.0).exp2()
@@ -1422,6 +1432,9 @@ class ModelBase:
             # Leave FP8 weights and their scales for _prepare_fp8_e4m3_tensors.
             if weight.dtype in (torch.float8_e4m3fn, torch.float8_e5m2) or scale.ndim < 2:
                 continue
+            # OCP MX weights (E8M0 scales, e.g. MXFP6 in ModelOpt MIXED_PRECISION checkpoints) are not NVFP4
+            if scale.dtype == torch.uint8 and self._is_mx_block_scale(weight, scale, packed_bits=6):
+                continue
             if weight.ndim != 2 or scale.shape[0] != weight.shape[0] or scale.shape[1] * 8 != weight.shape[1]:
                 raise ValueError(f"NVFP4 weight {name!r} has incompatible shapes: weight {list(weight.shape)}, scale {list(scale.shape)}")
 
@@ -1502,6 +1515,124 @@ class ModelBase:
         self._write_scales_tensor(new_name.replace(".weight", ".input_scale"), [s[1] for s in input_scales])
 
         del experts, merged
+
+    # ---- OCP MX block formats (E8M0 scale per 32 values along the last dimension) ----
+
+    _MX_BLOCK = 32
+
+    @staticmethod
+    def _is_mx_block_scale(weight: Tensor, scale: Tensor, packed_bits: int | None = None) -> bool:
+        """Whether `scale` is one E8M0 byte per 32 values of `weight` (packed_bits: bits per value of a uint8-packed weight)."""
+        if scale.dtype not in (torch.uint8, getattr(torch, "float8_e8m0fnu", torch.uint8)) or weight.ndim < 2:
+            return False
+        if tuple(scale.shape[:-1]) != tuple(weight.shape[:-1]):
+            return False
+        if packed_bits is None:
+            k = weight.shape[-1]
+        else:
+            if weight.dtype != torch.uint8 or (weight.shape[-1] * 8) % packed_bits != 0:
+                return False
+            k = weight.shape[-1] * 8 // packed_bits
+        return k % ModelBase._MX_BLOCK == 0 and scale.shape[-1] * ModelBase._MX_BLOCK == k
+
+    @staticmethod
+    def _unpack_mxfp6_codes(qs: Tensor) -> Tensor:
+        """[..., 3K/4] uint8 (little-endian 6-bit stream) -> [..., K] uint8 codes"""
+        b = qs.reshape(*qs.shape[:-1], qs.shape[-1] // 3, 3).to(torch.int32)
+        u = b[..., 0] | (b[..., 1] << 8) | (b[..., 2] << 16)
+        c = torch.stack([(u >> s) & 0x3F for s in (0, 6, 12, 18)], dim=-1)
+        return c.reshape(*qs.shape[:-1], qs.shape[-1] // 3 * 4).to(torch.uint8)
+
+    @staticmethod
+    def _pack_mxfp6_int16(qs: Tensor, scale: Tensor) -> Tensor:
+        """checkpoint MXFP6 (codes, E8M0 scales) -> int16 [..., K]: code | scale << 8"""
+        codes = ModelBase._unpack_mxfp6_codes(qs).to(torch.int16)
+        e = scale.view(torch.uint8).repeat_interleave(ModelBase._MX_BLOCK, dim=-1).to(torch.int16)
+        return torch.bitwise_or(codes, torch.bitwise_left_shift(e, 8))
+
+    _MXFP6_E2M3_VALUES = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+                          16, 18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60)  # E2M3 values times 8
+
+    @staticmethod
+    def _decode_mxfp6_int16(packed: Tensor) -> Tensor:
+        """int16 (code | E8M0 << 8) -> float32 values"""
+        kv = torch.tensor(ModelBase._MXFP6_E2M3_VALUES + tuple(-v for v in ModelBase._MXFP6_E2M3_VALUES), dtype=torch.float32)
+        codes = torch.bitwise_and(packed, 0x3F).to(torch.long)
+        e = torch.bitwise_and(torch.bitwise_right_shift(packed, 8), 0xFF).to(torch.float32)
+        return kv[codes] * torch.exp2(e - 130.0)
+
+    @staticmethod
+    def _mxfp6_blocks(codes: Tensor, e: Tensor, as_q8: bool) -> Tensor:
+        """codes [..., n, 32] uint8 and per-block E8M0 e [..., n] -> raw [..., n * type_size] uint8 blocks of
+        MXFP6_E2M3 (e, 24 packed bytes) or, exactly, Q8_0 (FP16 d = 2^(e-130), int8 E2M3 x 8)"""
+        n = codes.shape[-2]
+        if as_q8:
+            kv = torch.tensor(ModelBase._MXFP6_E2M3_VALUES + tuple(-v for v in ModelBase._MXFP6_E2M3_VALUES), dtype=torch.int8)
+            qs = kv[codes.to(torch.long)]
+            nonzero = (qs != 0).any(dim=-1)
+            exp = e.to(torch.int32) - 130
+            # d must be exact in FP16 (normal or subnormal): 2^-24 .. 2^15; an all-zero block takes d = 0
+            bad = nonzero & ((exp < -24) | (exp > 15))
+            if bool(bad.any()):
+                raise ValueError("MXFP6 scale outside the exact FP16 range, cannot convert exactly to Q8_0")
+            d = torch.where(nonzero, torch.ldexp(torch.ones_like(exp, dtype=torch.float32), exp), torch.zeros_like(exp, dtype=torch.float32))
+            d = d.to(torch.float16).view(torch.uint8).reshape(*d.shape, 2)
+            return torch.cat([d, qs.view(torch.uint8)], dim=-1).reshape(*codes.shape[:-2], n * 34)
+        c = codes.reshape(*codes.shape[:-1], 8, 4).to(torch.int32)
+        u = c[..., 0] | (c[..., 1] << 6) | (c[..., 2] << 12) | (c[..., 3] << 18)
+        b = torch.stack([u & 0xFF, (u >> 8) & 0xFF, (u >> 16) & 0xFF], dim=-1).to(torch.uint8).reshape(*codes.shape[:-2], n, 24)
+        return torch.cat([e.unsqueeze(-1).to(torch.uint8), b], dim=-1).reshape(*codes.shape[:-2], n * 25)
+
+    def _mxfp6_qtype(self) -> gguf.GGMLQuantizationType:
+        return gguf.GGMLQuantizationType.Q8_0 if self._mxfp6_as_q8 else gguf.GGMLQuantizationType.MXFP6_E2M3
+
+    def _repack_mxfp6(self, packed: Tensor, name: str) -> Tensor:
+        """int16 (code | E8M0 << 8) [..., K] -> raw uint8 blocks [..., K/32 * type_size] of self._mxfp6_qtype()"""
+        bs = self._MX_BLOCK
+        if packed.dtype != torch.int16 or packed.ndim < 2 or packed.shape[-1] % bs != 0:
+            raise ValueError(f"Cannot keep MXFP6 for {name!r}: the architecture changed the tensor layout")
+        n = packed.shape[-1] // bs
+        _, type_size = gguf.GGML_QUANT_SIZES[self._mxfp6_qtype()]
+        out_shape = (*packed.shape[:-1], n * type_size)
+        as_q8 = self._mxfp6_as_q8
+
+        def repack(t: Tensor) -> Tensor:
+            codes = torch.bitwise_and(t, 0x3F).to(torch.uint8).reshape(*t.shape[:-1], n, bs)
+            e = torch.bitwise_and(torch.bitwise_right_shift(t, 8), 0xFF).to(torch.uint8).reshape(*t.shape[:-1], n, bs)
+            if not torch.equal(e, e[..., :1].expand_as(e)):
+                raise ValueError(f"Cannot keep MXFP6 for {name!r}: the architecture broke the 32-value scale groups")
+            return ModelBase._mxfp6_blocks(codes, e[..., 0], as_q8)
+
+        if isinstance(packed, LazyTorchTensor):
+            return cast(torch.Tensor, LazyTorchTensor(meta=LazyTorchTensor.meta_with_dtype_and_shape(torch.uint8, out_shape),
+                                                      args=(packed,), func=repack))
+        return repack(packed)
+
+    def _mxfp6_rows_to_blocks(self, qs: np.ndarray, scale: np.ndarray) -> np.ndarray:
+        """eager: checkpoint MXFP6 rows (qs [rows, 3K/4], E8M0 scale [rows, K/32]) -> raw blocks [rows, K/32 * type_size]"""
+        bs = self._MX_BLOCK
+        codes = self._unpack_mxfp6_codes(torch.from_numpy(np.ascontiguousarray(qs)))
+        n = codes.shape[-1] // bs
+        e = torch.from_numpy(np.ascontiguousarray(scale)).view(torch.uint8)
+        return self._mxfp6_blocks(codes.reshape(*codes.shape[:-1], n, bs), e, self._mxfp6_as_q8).numpy()
+
+    def _prepare_mxfp6_tensors(self):
+        """Pair every MXFP6 E2M3 weight with its E8M0 scale (see _mxfp6_source)."""
+        for name in list(self.model_tensors.keys()):
+            if not name.endswith(".weight"):
+                continue
+            scale_name = name + "_scale"
+            if scale_name not in self.model_tensors:
+                continue
+            w = self.model_tensors[name]
+            s = self.model_tensors[scale_name]
+            if not self._is_mx_block_scale(w(), s(), packed_bits=6):
+                continue
+            self.model_tensors[name] = lambda w=w, s=s: ModelBase._pack_mxfp6_int16(w(), s())
+            del self.model_tensors[scale_name]
+            self._mxfp6_source.add(name)
+        if self._mxfp6_source:
+            logger.info(f"MXFP6 E2M3: {len(self._mxfp6_source)} weights, stored as {self._mxfp6_qtype().name}")
 
     def _include_ple_tensor(self, name: str) -> bool:
         is_ple = name == gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD] + ".weight"
@@ -1613,6 +1744,7 @@ class ModelBase:
                             self.model_tensors[input_scale_name] = inverse_scale(self.model_tensors.pop(name))
             self._generate_nvfp4_tensors()
 
+        self._prepare_mxfp6_tensors()
         self._prepare_fp8_e4m3_tensors()
         self.dequant_model()
 
@@ -1644,7 +1776,7 @@ class ModelBase:
             old_dtype = data_torch.dtype
 
             # convert any unsupported data types to float32
-            if data_torch.dtype not in (torch.float16, torch.float32) and name not in self._fp8_e4m3_preserved:
+            if data_torch.dtype not in (torch.float16, torch.float32) and name not in self._fp8_e4m3_preserved and name not in self._mxfp6_source:
                 data_torch = data_torch.to(torch.float32)
 
             # use the first number-like part of the tensor name as the block id
@@ -1659,6 +1791,16 @@ class ModelBase:
                     continue
                 n_dims = len(data_torch.shape)
                 data_qtype: gguf.GGMLQuantizationType | bool = self.tensor_force_quant(name, new_name, bid, n_dims)
+
+                raw_qtype = self._raw_tensor_qtype.pop(new_name, None)
+                if name in self._mxfp6_source and getattr(data_torch, "dtype", None) is torch.int16:
+                    if n_dims <= 1 or new_name.endswith("_norm.weight") or self._tensor_requires_f32(new_name, bid, n_dims):
+                        data_torch = self._decode_mxfp6_int16(data_torch)
+                    else:
+                        raw_qtype = self._mxfp6_qtype()
+                        data_torch = self._repack_mxfp6(data_torch, new_name)
+                if raw_qtype is not None:
+                    data_qtype = raw_qtype
 
                 # Most of the codebase that takes in 1D tensors or norms only handles F32 tensors
                 if n_dims <= 1 or new_name.endswith("_norm.weight"):
@@ -1711,7 +1853,7 @@ class ModelBase:
                 quantize = data.quantize if isinstance(data, gguf.LazyChunkedTensor) else (
                     lambda qtype, d=data: gguf.quants.quantize(d, qtype))
 
-                if not (data_qtype == gguf.GGMLQuantizationType.F8_E4M3 and data.dtype == np.uint8):
+                if raw_qtype is None and not (data_qtype == gguf.GGMLQuantizationType.F8_E4M3 and data.dtype == np.uint8):
                     try:
                         data = quantize(data_qtype)
                     except gguf.QuantError as e:
@@ -1766,7 +1908,9 @@ class ModelBase:
             self.metadata.name = self.dir_model.name
 
         if self.ftype in (gguf.LlamaFileType.ALL_F32, gguf.LlamaFileType.MOSTLY_F16, gguf.LlamaFileType.MOSTLY_BF16):
-            if self._is_nvfp4:
+            if self._mxfp6_source:
+                self.ftype = gguf.LlamaFileType.MOSTLY_Q8_0 if self._mxfp6_as_q8 else gguf.LlamaFileType.MOSTLY_MXFP6_E2M3
+            elif self._is_nvfp4:
                 self.ftype = gguf.LlamaFileType.MOSTLY_NVFP4
             elif self._is_mxfp4:
                 self.ftype = gguf.LlamaFileType.MOSTLY_MXFP4_MOE

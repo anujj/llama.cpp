@@ -249,12 +249,24 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
 
         # an FP8 table keeps its bytes and gets a scale tensor, any other type has the scale folded in
         keep_fp8 = name in self._fp8_e4m3_preserved
-        table = gguf.LazyChunkedTensor(
-            [self._load_ple_shard(shard, keep_fp8) for shard in shards],
-            shape=(rows, self._ple_row_dim),
-            dtype=np.uint8 if keep_fp8 else np.float32,
-        )
         gguf_name = gguf.TENSOR_NAMES[gguf.MODEL_TENSOR.PER_LAYER_TOKEN_EMBD]
+        # an MXFP6 table (E8M0 scale per 32 values in every shard) is written in blocks, shard by shard
+        mxfp6 = all(shard in self._mxfp6_source for shard in shards)
+        if mxfp6:
+            qtype = self._mxfp6_qtype()
+            block_size, type_size = gguf.GGML_QUANT_SIZES[qtype]
+            table = gguf.LazyChunkedTensor(
+                [self._load_ple_shard(shard, False) for shard in shards],
+                shape=(rows, self._ple_row_dim // block_size * type_size),
+                dtype=np.uint8,
+            )
+            self._raw_tensor_qtype[gguf_name + ".weight"] = qtype
+        else:
+            table = gguf.LazyChunkedTensor(
+                [self._load_ple_shard(shard, keep_fp8) for shard in shards],
+                shape=(rows, self._ple_row_dim),
+                dtype=np.uint8 if keep_fp8 else np.float32,
+            )
         out = [(gguf_name + ".weight", cast(Tensor, table))]
         if keep_fp8 and self._ple_scale is not None:
             out.append((gguf_name + ".scale", torch.tensor([self._ple_scale], dtype=torch.float32)))
@@ -264,6 +276,8 @@ class Qwen4ExpTextModel(_Qwen35MRopeMixin, _LinearAttentionVReorderBase):
         def load() -> np.ndarray:
             # a fresh lazy tensor every call, or to_eager() memoizes every shard
             eager = LazyTorchTensor.to_eager(self.model_tensors[name]())
+            if name in self._mxfp6_source:
+                return self._repack_mxfp6(eager, name).contiguous().numpy()
             if keep_fp8:
                 if eager.dtype != torch.float8_e4m3fn:
                     raise ValueError(f"PLE shard {name} is {eager.dtype}, expected FP8 like the other shards")
