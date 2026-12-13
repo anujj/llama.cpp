@@ -987,9 +987,30 @@ static __device__ __forceinline__ uint32_t ggml_cuda_byte_msb_mask(const uint32_
 #endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
+// cvt.rn.f16x2.e2m3x2 of the Blackwell families (sm_100, sm_110, sm_120): needs a family or arch specific build (e.g. sm_120a)
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __CUDA_ARCH__ < GGML_CUDA_CC_RUBIN && defined(__CUDA_ARCH_FAMILY_SPECIFIC__) && \
+    !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+#define FP6_CVT_AVAILABLE
+#endif
+
 // MXFP6 E2M3: 4 codes in the low 24 bits of p (code i in bits [6i, 6i+6), the little-endian 6-bit stream of
 // block_mxfp6_e2m3) -> the 4 values times 8 as int8 (exact, in [-60, 60]), code i in byte i.
 static __device__ __forceinline__ int ggml_cuda_mxfp6_e2m3_to_i8x4(const uint32_t p) {
+#ifdef FP6_CVT_AVAILABLE
+    // E2M3 -> FP16 in hardware (2 codes per byte pair, the upper 2 bits of a byte are ignored), then v*8 + 1536:
+    // FP16 holds the integers 1024..2047 exactly, so the low byte of the result is v*8 as int8
+    const uint32_t c01 = __byte_perm(p,       p << 2,  0x0050); // byte 0: bits [0, 8), byte 1: bits [6, 14) of p
+    const uint32_t c23 = __byte_perm(p >> 12, p >> 10, 0x0050); // byte 0: bits [12, 20), byte 1: bits [18, 26)
+    uint32_t h01;
+    uint32_t h23;
+    asm("{\n\t.reg .b16 c;\n\tcvt.u16.u32 c, %1;\n\tcvt.rn.f16x2.e2m3x2 %0, c;\n\t}" : "=r"(h01) : "r"(c01));
+    asm("{\n\t.reg .b16 c;\n\tcvt.u16.u32 c, %1;\n\tcvt.rn.f16x2.e2m3x2 %0, c;\n\t}" : "=r"(h23) : "r"(c23));
+    const half2 s = __floats2half2_rn(8.0f, 8.0f);
+    const half2 o = __floats2half2_rn(1536.0f, 1536.0f);
+    const half2 f01 = __hfma2(*(const half2 *) &h01, s, o);
+    const half2 f23 = __hfma2(*(const half2 *) &h23, s, o);
+    return __byte_perm(*(const uint32_t *) &f01, *(const uint32_t *) &f23, 0x6420);
+#else
     uint32_t c = p & 0x0000003Fu;
     c |= (p << 2) & 0x00003F00u;
     c |= (p << 4) & 0x003F0000u;
@@ -1000,6 +1021,7 @@ static __device__ __forceinline__ int ggml_cuda_mxfp6_e2m3_to_i8x4(const uint32_
     const uint32_t neg  = ggml_cuda_byte_msb_mask(c << 2);              // bit 5, the sign
     const uint32_t mag  = (c & 0x1F1F1F1Fu) + (c & ge16 & 0x0F0F0F0Fu) + 2u*(c & ge24 & 0x07070707u);
     return __vsub4(mag ^ neg, neg); // bytewise -mag where the sign is set
+#endif // FP6_CVT_AVAILABLE
 }
 
 static __device__ __forceinline__ float ggml_cuda_ue4m3_to_fp32(uint8_t x) {

@@ -1744,7 +1744,9 @@ struct test_case {
 
         ggml_backend_buffer_ptr buf_weights(nullptr);
         if (ctx_weights) {
-            buf_weights.reset(ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend));
+            ggml_backend_buffer_type_t buft_weights = test_weight_buft(backend, ctx.get(), ctx_weights.get());
+            buf_weights.reset(buft_weights ? ggml_backend_alloc_ctx_tensors_from_buft(ctx_weights.get(), buft_weights)
+                                           : ggml_backend_alloc_ctx_tensors(ctx_weights.get(), backend));
             if (buf_weights == NULL) {
                 printf("failed to allocate weight tensors\n");
                 return false;
@@ -17082,6 +17084,24 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Qwen4-35B-A3B MXFP6 / Q8_0 weights at decode, spec-dec and prefill batch sizes (rows x K):
+    // lm_head 248320 x 2048, GDN qkv 8192 x 2048, z 4096 x 2048, out 2048 x 4096, attention k/v 512 x 2048
+    for (ggml_type type : {GGML_TYPE_MXFP6_E2M3, GGML_TYPE_Q8_0}) {
+        for (int64_t n : {1, 4, 8, 16, 24, 512}) {
+            for (auto mk : std::vector<std::array<int64_t, 2>>{{248320, 2048}, {8192, 2048}, {4096, 2048}, {2048, 4096}, {512, 2048}}) {
+                if (mk[0] == 248320 && n > 24) {
+                    continue;
+                }
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
+            }
+        }
+        // routed experts: 256 experts top-8, down 2048 x 512, gate/up 512 x 2048
+        for (int64_t n : {1, 4, 8, 16, 24, 512}) {
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, false, 2048, n, 512));
+            test_cases.emplace_back(new test_mul_mat_id(type, GGML_TYPE_F32, 256, 8, false, 512, n, 2048));
+        }
+    }
 
     test_cases.emplace_back(new test_timestep_embedding());
     test_cases.emplace_back(new test_timestep_embedding(GGML_TYPE_F32, {32769, 1, 1, 1}, 4096, 10000));

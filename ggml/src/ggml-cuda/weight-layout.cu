@@ -1,22 +1,14 @@
 #include "weight-layout.cuh"
 #include "convert.cuh"
 
-// One thread per block: move its scale and value bytes between the GGUF block layout and the split layout of its row.
+// block c of a row: from the GGUF block layout (scales then values) to the split layout (values of the row, then its scales), or back
 template <int sbytes, int vbytes, bool to_split>
-static __global__ void k_wl_convert(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, const int64_t nblocks, const int nbpr) {
-    const int64_t b = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
-    if (b >= nblocks) {
-        return;
-    }
+static __device__ __forceinline__ void wl_move_block(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, const int c, const int nbpr) {
     constexpr int bs = sbytes + vbytes;
 
-    const int64_t r   = b / nbpr;
-    const int     c   = b - r*nbpr;
-    const int64_t row = r*nbpr*bs;
-
-    const int64_t iblk = b*bs;                           // block layout: scales then values
-    const int64_t ival = row + (int64_t) c*vbytes;        // split layout: values of the row ...
-    const int64_t isc  = row + (int64_t) nbpr*vbytes + c*sbytes; // ... then its scales
+    const int iblk = c*bs;
+    const int ival = c*vbytes;
+    const int isc  = nbpr*vbytes + c*sbytes;
 
 #pragma unroll
     for (int i = 0; i < sbytes; ++i) {
@@ -36,31 +28,73 @@ static __global__ void k_wl_convert(const uint8_t * __restrict__ src, uint8_t * 
     }
 }
 
+// in place, one CUDA block per row: the row is first copied to shared memory
 template <int sbytes, int vbytes>
-static void wl_convert_rows(bool to_split, void * data, int64_t nrows, int64_t nbpr, void * tmp, int64_t rows_per_chunk, cudaStream_t stream) {
-    const size_t row_size = (size_t) nbpr*(sbytes + vbytes);
-    for (int64_t r0 = 0; r0 < nrows; r0 += rows_per_chunk) {
-        const int64_t nr = std::min(rows_per_chunk, nrows - r0);
-        uint8_t * chunk = (uint8_t *) data + r0*row_size;
-        CUDA_CHECK(cudaMemcpyAsync(tmp, chunk, nr*row_size, cudaMemcpyDeviceToDevice, stream));
-        const int64_t nblocks = nr*nbpr;
-        const int block_size = 256;
-        const int64_t nblk = (nblocks + block_size - 1) / block_size;
-        if (to_split) {
-            k_wl_convert<sbytes, vbytes, true><<<nblk, block_size, 0, stream>>>((const uint8_t *) tmp, chunk, nblocks, nbpr);
-        } else {
-            k_wl_convert<sbytes, vbytes, false><<<nblk, block_size, 0, stream>>>((const uint8_t *) tmp, chunk, nblocks, nbpr);
-        }
-        CUDA_CHECK(cudaGetLastError());
+static __global__ void k_wl_split_rows(uint8_t * __restrict__ data, const int nbpr) {
+    extern __shared__ int4 wl_row_s[];
+    const int row_size = nbpr*(sbytes + vbytes);
+    uint8_t * row = data + (int64_t) blockIdx.x*row_size;
+
+    for (int i = threadIdx.x; i < row_size/(int) sizeof(int4); i += blockDim.x) {
+        wl_row_s[i] = ((const int4 *) row)[i];
+    }
+    __syncthreads();
+    for (int c = threadIdx.x; c < nbpr; c += blockDim.x) {
+        wl_move_block<sbytes, vbytes, true>((const uint8_t *) wl_row_s, row, c, nbpr);
     }
 }
 
-void ggml_cuda_wl_convert_rows(ggml_type type, bool to_split, void * data, int64_t nrows, int64_t nbpr,
-        void * tmp, int64_t rows_per_chunk, cudaStream_t stream) {
-    GGML_ASSERT(rows_per_chunk > 0);
+// one thread per block
+template <int sbytes, int vbytes>
+static __global__ void k_wl_unsplit_rows(const uint8_t * __restrict__ src, uint8_t * __restrict__ dst, const int64_t nblocks, const int nbpr) {
+    const int64_t b = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    if (b >= nblocks) {
+        return;
+    }
+    const int64_t r   = b / nbpr;
+    const int     c   = b - r*nbpr;
+    const int64_t row = r*nbpr*(sbytes + vbytes);
+    wl_move_block<sbytes, vbytes, false>(src + row, dst + row, c, nbpr);
+}
+
+template <int sbytes, int vbytes>
+static void wl_split_rows(void * data, const int64_t nrows, const int64_t nbpr, cudaStream_t stream) {
+    const size_t row_size = nbpr*(sbytes + vbytes);
+    GGML_ASSERT(row_size % sizeof(int4) == 0 && row_size <= GGML_CUDA_WL_MAX_ROW_BYTES);
+    GGML_ASSERT((uintptr_t) data % sizeof(int4) == 0);
+    if (nrows == 0) {
+        return;
+    }
+    k_wl_split_rows<sbytes, vbytes><<<nrows, 256, row_size, stream>>>((uint8_t *) data, nbpr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+template <int sbytes, int vbytes>
+static void wl_unsplit_rows(const void * src, void * dst, const int64_t nrows, const int64_t nbpr, cudaStream_t stream) {
+    const int64_t nblocks = nrows*nbpr;
+    if (nblocks == 0) {
+        return;
+    }
+    const int block_size = 256;
+    k_wl_unsplit_rows<sbytes, vbytes><<<(nblocks + block_size - 1) / block_size, block_size, 0, stream>>>(
+        (const uint8_t *) src, (uint8_t *) dst, nblocks, nbpr);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void ggml_cuda_wl_split_rows(ggml_type type, void * data, int64_t nrows, int64_t nbpr, cudaStream_t stream) {
     switch (type) {
         case GGML_TYPE_MXFP6_E2M3:
-            wl_convert_rows<1, QK_MXFP6*3/4>(to_split, data, nrows, nbpr, tmp, rows_per_chunk, stream);
+            wl_split_rows<1, QK_MXFP6*3/4>(data, nrows, nbpr, stream);
+            break;
+        default:
+            GGML_ABORT("%s: type %s has no split layout", __func__, ggml_type_name(type));
+    }
+}
+
+void ggml_cuda_wl_unsplit_rows(ggml_type type, const void * src, void * dst, int64_t nrows, int64_t nbpr, cudaStream_t stream) {
+    switch (type) {
+        case GGML_TYPE_MXFP6_E2M3:
+            wl_unsplit_rows<1, QK_MXFP6*3/4>(src, dst, nrows, nbpr, stream);
             break;
         default:
             GGML_ABORT("%s: type %s has no split layout", __func__, ggml_type_name(type));

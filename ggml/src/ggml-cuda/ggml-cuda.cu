@@ -1403,20 +1403,10 @@ bool ggml_cuda_wl_is_split(const ggml_tensor * t) {
     return base->buffer && ggml_backend_buffer_is_cuda_wl(base->buffer) && ggml_cuda_wl_supported(base->type, base->ne[0]);
 }
 
-// convert all rows of t (not a view) in place on stream
-static void ggml_cuda_wl_convert_tensor(const ggml_tensor * t, bool to_split, cudaStream_t stream) {
+// convert all rows of t (not a view) to the split layout in place on stream
+static void ggml_cuda_wl_split_tensor(const ggml_tensor * t, cudaStream_t stream) {
     GGML_ASSERT(t->view_src == nullptr && ggml_is_contiguous(t));
-    const ggml_cuda_wl_desc desc = ggml_cuda_wl_get_desc(t->type);
-    const int64_t nrows = ggml_nrows(t);
-    const int64_t nbpr  = t->ne[0] / desc.qk;
-    const size_t row_size = ggml_row_size(t->type, t->ne[0]);
-    // bounded temporary memory: chunks of rows
-    const int64_t rows_per_chunk = std::max<int64_t>(1, std::min<int64_t>(nrows, (int64_t) ((64ull << 20) / row_size)));
-    void * tmp = nullptr;
-    CUDA_CHECK(cudaMalloc(&tmp, rows_per_chunk*row_size));
-    ggml_cuda_wl_convert_rows(t->type, to_split, t->data, nrows, nbpr, tmp, rows_per_chunk, stream);
-    CUDA_CHECK(cudaStreamSynchronize(stream));
-    CUDA_CHECK(cudaFree(tmp));
+    ggml_cuda_wl_split_rows(t->type, t->data, ggml_nrows(t), t->ne[0] / ggml_cuda_wl_get_desc(t->type).qk, stream);
 }
 
 // after a write of [offset, offset + size): convert t once all of it was written
@@ -1431,7 +1421,7 @@ static void ggml_cuda_wl_tensor_written(ggml_backend_buffer_t buffer, ggml_tenso
     GGML_ASSERT(written <= ggml_nbytes(tensor));
     if (written == ggml_nbytes(tensor)) {
         ctx->written.erase(tensor);
-        ggml_cuda_wl_convert_tensor(tensor, /*to_split =*/ true, stream);
+        ggml_cuda_wl_split_tensor(tensor, stream);
     }
 }
 
@@ -1444,21 +1434,31 @@ static void ggml_backend_cuda_wl_buffer_set_tensor(ggml_backend_buffer_t buffer,
     CUDA_CHECK(cudaStreamSynchronize(cudaStreamPerThread));
 }
 
-// reads go through a temporary copy in the GGUF layout
+// reads convert the rows that hold [offset, offset + size) back to the GGUF layout, in chunks through temporary memory
 static void ggml_cuda_wl_read_tensor(const ggml_tensor * tensor, void * data, size_t offset, size_t size, cudaStream_t stream) {
     if (tensor->view_src != nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0])) {
         GGML_ASSERT(tensor->view_src == nullptr || !ggml_cuda_wl_supported(tensor->type, tensor->ne[0]));
         CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tensor->data + offset, size, cudaMemcpyDeviceToHost, stream));
         return;
     }
-    const size_t nbytes = ggml_nbytes(tensor);
+    if (size == 0) {
+        return;
+    }
+    const size_t  row_size = ggml_row_size(tensor->type, tensor->ne[0]);
+    const int64_t nbpr     = tensor->ne[0] / ggml_cuda_wl_get_desc(tensor->type).qk;
+    const int64_t r0       = offset / row_size;
+    const int64_t r1       = (offset + size + row_size - 1) / row_size;
+    const int64_t rows_per_chunk = std::max<int64_t>(1, std::min<int64_t>(r1 - r0, (int64_t) ((64ull << 20) / row_size)));
+
     void * tmp = nullptr;
-    CUDA_CHECK(cudaMalloc(&tmp, nbytes));
-    CUDA_CHECK(cudaMemcpyAsync(tmp, tensor->data, nbytes, cudaMemcpyDeviceToDevice, stream));
-    ggml_tensor tmp_tensor = *tensor;
-    tmp_tensor.data = tmp;
-    ggml_cuda_wl_convert_tensor(&tmp_tensor, /*to_split =*/ false, stream);
-    CUDA_CHECK(cudaMemcpyAsync(data, (const char *) tmp + offset, size, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMalloc(&tmp, rows_per_chunk*row_size));
+    for (int64_t r = r0; r < r1; r += rows_per_chunk) {
+        const int64_t nr = std::min(rows_per_chunk, r1 - r);
+        ggml_cuda_wl_unsplit_rows(tensor->type, (const char *) tensor->data + r*row_size, tmp, nr, nbpr, stream);
+        const size_t lo = std::max(offset, (size_t) r*row_size);
+        const size_t hi = std::min(offset + size, (size_t) (r + nr)*row_size);
+        CUDA_CHECK(cudaMemcpyAsync((char *) data + (lo - offset), (const char *) tmp + (lo - r*row_size), hi - lo, cudaMemcpyDeviceToHost, stream));
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     CUDA_CHECK(cudaFree(tmp));
 }

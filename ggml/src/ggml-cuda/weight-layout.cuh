@@ -27,18 +27,23 @@ static constexpr __host__ __device__ ggml_cuda_wl_desc ggml_cuda_wl_get_desc(ggm
 
 // rows must be a multiple of 512 values: 16-byte aligned rows and value runs of whole 16-byte chunks
 #define GGML_CUDA_WL_ROW_ALIGN 512
+// rows are converted in shared memory
+#define GGML_CUDA_WL_MAX_ROW_BYTES (48*1024)
 
 // whether t (or the tensor it views) is stored in the split layout
 bool ggml_cuda_wl_is_split(const ggml_tensor * t);
 
 // whether a tensor of this type and row length can be stored in the split layout
 static inline bool ggml_cuda_wl_supported(ggml_type type, int64_t ne0) {
-    return ggml_cuda_wl_get_desc(type).qk > 0 && ne0 % GGML_CUDA_WL_ROW_ALIGN == 0;
+    const ggml_cuda_wl_desc desc = ggml_cuda_wl_get_desc(type);
+    return desc.qk > 0 && ne0 % GGML_CUDA_WL_ROW_ALIGN == 0 && (ne0/desc.qk)*(desc.sbytes + desc.vbytes) <= GGML_CUDA_WL_MAX_ROW_BYTES;
 }
 
-// In-place conversion of nrows contiguous rows of nbpr blocks between the layouts, through tmp (at least rows_per_chunk rows).
-void ggml_cuda_wl_convert_rows(ggml_type type, bool to_split, void * data, int64_t nrows, int64_t nbpr,
-        void * tmp, int64_t rows_per_chunk, cudaStream_t stream);
+// nrows contiguous rows of nbpr blocks from the GGUF layout to the split layout, in place
+void ggml_cuda_wl_split_rows(ggml_type type, void * data, int64_t nrows, int64_t nbpr, cudaStream_t stream);
+
+// nrows contiguous rows of nbpr blocks from the split layout back to the GGUF layout, from src to dst
+void ggml_cuda_wl_unsplit_rows(ggml_type type, const void * src, void * dst, int64_t nrows, int64_t nbpr, cudaStream_t stream);
 
 // Rows of a split weight to F32/F16/BF16 (cuBLAS fallback): ne00 values per row, rows (i01, i02, i03) at block strides s01, s02, s03.
 template <typename dst_t>
