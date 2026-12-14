@@ -13085,6 +13085,7 @@ static const ggml_type all_types[] = {
     GGML_TYPE_Q2_0,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4,
     GGML_TYPE_MXFP6_E2M3,
+    GGML_TYPE_MXFP8_E4M3,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_Q2_K, GGML_TYPE_Q3_K,
     GGML_TYPE_Q4_K, GGML_TYPE_Q5_K,
@@ -13105,6 +13106,7 @@ static const ggml_type base_types[] = {
     GGML_TYPE_Q4_1, // for I8MM tests
     GGML_TYPE_Q4_K,
     GGML_TYPE_MXFP4, GGML_TYPE_NVFP4, // TODO: or "other"
+    GGML_TYPE_MXFP8_E4M3,
     GGML_TYPE_F8_E4M3,
     GGML_TYPE_IQ2_XXS
 };
