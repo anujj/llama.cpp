@@ -7093,6 +7093,10 @@ struct test_mul_mat : public test_case {
         if (type_a == GGML_TYPE_MXFP6_E2M3 && test_weight_buft_extra() && n >= test_cutlass_min_batch() && backend_has_feature(backend, "CUTLASS_MX")) {
             return 5e-3;
         }
+        // MXFP8 weights with at least 128 rows too
+        if (type_a == GGML_TYPE_MXFP8_E4M3 && m >= 128 && test_weight_buft_extra() && n >= test_cutlass_min_batch() && backend_has_feature(backend, "CUTLASS_MX")) {
+            return 5e-3;
+        }
         return max_nmse_err();
     }
 
@@ -7499,6 +7503,10 @@ struct test_mul_mat_id : public test_case {
         }
         // MX experts in the split layout go to a CUTLASS grouped GEMM for large batches, which quantizes src1 to MXFP8
         if (type_a == GGML_TYPE_MXFP6_E2M3 && test_weight_buft_extra() && n >= test_cutlass_moe_min_batch() && backend_has_feature(backend, "CUTLASS_MX")) {
+            return 5e-3;
+        }
+        // MXFP8 experts with enough tokens per expert go to the dense CUTLASS GEMM, one expert at a time
+        if (type_a == GGML_TYPE_MXFP8_E4M3 && m >= 128 && test_weight_buft_extra() && n >= test_cutlass_min_batch() && backend_has_feature(backend, "CUTLASS_MX")) {
             return 5e-3;
         }
         return max_nmse_err();

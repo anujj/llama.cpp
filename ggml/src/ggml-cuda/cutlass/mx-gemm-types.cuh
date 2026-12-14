@@ -86,10 +86,15 @@ struct GemmGrouped {
 
 using Coop = cutlass::gemm::KernelTmaWarpSpecializedMxf8f6f4Sm120;
 using E2M3 = cutlass::mx_float6_t<cutlass::float_e2m3_t>;
+using E4M3 = cutlass::mx_float8_t<cutlass::float_e4m3_t>;
 
 // the kernels in the fatbin, by name: MXFP6 E2M3 weights with 128x128 and 128x64 tiles, F32 output
 using W6A8_128x128 = Gemm<E2M3, 128, Shape<_128, _128, _128>, Coop, float>;
 using W6A8_128x64  = Gemm<E2M3, 128, Shape<_128, _64,  _128>, Coop, float>;
+
+// MXFP8 E4M3 weights
+using W8A8_128x128 = Gemm<E4M3, 16, Shape<_128, _128, _128>, Coop, float>;
+using W8A8_128x64  = Gemm<E4M3, 16, Shape<_128, _64,  _128>, Coop, float>;
 
 // grouped, few tokens per expert: N tiles of 64 and 32 tokens
 using W6A8_G_128x64 = GemmGrouped<E2M3, 128, Shape<_128, _64, _128>, float>;

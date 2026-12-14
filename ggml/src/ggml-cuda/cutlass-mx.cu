@@ -41,6 +41,8 @@ struct cutlass_mx_module {
     CUfunction w6a8_128x64    = nullptr;
     CUfunction w6a8_g_128x64  = nullptr;
     CUfunction w6a8_g_128x32  = nullptr;
+    CUfunction w8a8_128x128   = nullptr;
+    CUfunction w8a8_128x64    = nullptr;
 };
 
 } // namespace
@@ -70,6 +72,10 @@ static const cutlass_mx_module & ggml_cuda_cutlass_get_module(int device) {
         CU_CHECK(cuFuncSetAttribute(m.w6a8_128x64,   CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W6A8_128x64::Kernel::SharedStorageSize));
         CU_CHECK(cuFuncSetAttribute(m.w6a8_g_128x64, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W6A8_G_128x64::Kernel::SharedStorageSize));
         CU_CHECK(cuFuncSetAttribute(m.w6a8_g_128x32, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W6A8_G_128x32::Kernel::SharedStorageSize));
+        CU_CHECK(cuModuleGetFunction(&m.w8a8_128x128, m.mod, "ggml_cutlass_w8a8_128x128"));
+        CU_CHECK(cuModuleGetFunction(&m.w8a8_128x64,  m.mod, "ggml_cutlass_w8a8_128x64"));
+        CU_CHECK(cuFuncSetAttribute(m.w8a8_128x128,  CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W8A8_128x128::Kernel::SharedStorageSize));
+        CU_CHECK(cuFuncSetAttribute(m.w8a8_128x64,   CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, ggml_cutlass_mx::W8A8_128x64::Kernel::SharedStorageSize));
     }
     return m;
 }
@@ -649,9 +655,10 @@ struct ggml_cuda_cutlass_dense {
 };
 
 using ggml_cuda_cutlass_dense_mxfp6 = ggml_cuda_cutlass_dense<ggml_cutlass_mx::W6A8_128x128, ggml_cutlass_mx::W6A8_128x64>;
+using ggml_cuda_cutlass_dense_mxfp8 = ggml_cuda_cutlass_dense<ggml_cutlass_mx::W8A8_128x128, ggml_cutlass_mx::W8A8_128x64>;
 
 static bool ggml_cuda_cutlass_dense_supported(const ggml_type type) {
-    return type == GGML_TYPE_MXFP6_E2M3;
+    return type == GGML_TYPE_MXFP6_E2M3 || type == GGML_TYPE_MXFP8_E4M3;
 }
 
 bool ggml_cuda_cutlass_should_use_mul_mat(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
@@ -681,6 +688,8 @@ bool ggml_cuda_cutlass_should_use_mul_mat(const ggml_tensor * src0, const ggml_t
     }
     switch (src0->type) {
         case GGML_TYPE_MXFP6_E2M3: return ggml_cuda_cutlass_dense_mxfp6::can_implement(m, n, k, device);
+        // weights with fewer rows than one tile (e.g. linear attention alpha/beta) stay with cuBLAS
+        case GGML_TYPE_MXFP8_E4M3: return m >= 128 && ggml_cuda_cutlass_dense_mxfp8::can_implement(m, n, k, device);
         default:                   return false;
     }
 }
@@ -708,6 +717,10 @@ void ggml_cuda_cutlass_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tenso
     switch (src0->type) {
         case GGML_TYPE_MXFP6_E2M3:
             ggml_cuda_cutlass_dense_mxfp6::launch(mod.w6a8_128x128, mod.w6a8_128x64, src0->data, a_sf.get(), b_q.get(), b_sf.get(), dst->data,
+                m, n, k, device, stream);
+            break;
+        case GGML_TYPE_MXFP8_E4M3:
+            ggml_cuda_cutlass_dense_mxfp8::launch(mod.w8a8_128x128, mod.w8a8_128x64, src0->data, a_sf.get(), b_q.get(), b_sf.get(), dst->data,
                 m, n, k, device, stream);
             break;
         default:
