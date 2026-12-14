@@ -631,12 +631,35 @@ static bool ggml_cuda_cutlass_narrow_tile(const int64_t m, const int64_t n, cons
     return ((m + 127)/128)*((n + 127)/128) < 2*ggml_cuda_info().devices[device].nsm;
 }
 
+// the dense GEMMs of a weight type: 128x128 and 128x64 tiles
+template <class G128, class G64>
+struct ggml_cuda_cutlass_dense {
+    static bool can_implement(const int m, const int n, const int k, const int device) {
+        return ggml_cuda_cutlass_narrow_tile(m, n, device) ?
+            ggml_cuda_cutlass_gemm_can_implement<G64>(m, n, k, device) : ggml_cuda_cutlass_gemm_can_implement<G128>(m, n, k, device);
+    }
+    static void launch(CUfunction f128, CUfunction f64, const void * a, const void * a_sf, const void * b, const void * b_sf, void * d,
+            const int m, const int n, const int k, const int device, cudaStream_t stream) {
+        if (ggml_cuda_cutlass_narrow_tile(m, n, device)) {
+            ggml_cuda_cutlass_gemm_launch<G64>(f64, a, a_sf, b, b_sf, d, m, n, k, device, stream);
+        } else {
+            ggml_cuda_cutlass_gemm_launch<G128>(f128, a, a_sf, b, b_sf, d, m, n, k, device, stream);
+        }
+    }
+};
+
+using ggml_cuda_cutlass_dense_mxfp6 = ggml_cuda_cutlass_dense<ggml_cutlass_mx::W6A8_128x128, ggml_cutlass_mx::W6A8_128x64>;
+
+static bool ggml_cuda_cutlass_dense_supported(const ggml_type type) {
+    return type == GGML_TYPE_MXFP6_E2M3;
+}
+
 bool ggml_cuda_cutlass_should_use_mul_mat(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
     const int device = ggml_cuda_get_device();
     if (!ggml_cuda_cutlass_available(device)) {
         return false;
     }
-    if (src0->type != GGML_TYPE_MXFP6_E2M3 || !ggml_cuda_wl_is_split(src0) || src0->ne[2] != 1 || src0->ne[3] != 1 || src0->ne[0] % 128 != 0) {
+    if (!ggml_cuda_cutlass_dense_supported(src0->type) || !ggml_cuda_wl_is_split(src0) || src0->ne[2] != 1 || src0->ne[3] != 1 || src0->ne[0] % 128 != 0) {
         return false;
     }
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || src1->nb[0] != ggml_type_size(src1->type) ||
@@ -656,9 +679,10 @@ bool ggml_cuda_cutlass_should_use_mul_mat(const ggml_tensor * src0, const ggml_t
     if (n < ggml_cuda_cutlass_min_batch()) {
         return false;
     }
-    return ggml_cuda_cutlass_narrow_tile(m, n, device) ?
-        ggml_cuda_cutlass_gemm_can_implement<ggml_cutlass_mx::W6A8_128x64>(m, n, k, device) :
-        ggml_cuda_cutlass_gemm_can_implement<ggml_cutlass_mx::W6A8_128x128>(m, n, k, device);
+    switch (src0->type) {
+        case GGML_TYPE_MXFP6_E2M3: return ggml_cuda_cutlass_dense_mxfp6::can_implement(m, n, k, device);
+        default:                   return false;
+    }
 }
 
 void ggml_cuda_cutlass_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -681,12 +705,13 @@ void ggml_cuda_cutlass_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tenso
     if (ggml_cuda_cutlass_debug()) {
         GGML_LOG_INFO("%s: %s [%lld x %lld] x %lld, tile 128x%d\n", __func__, src0->name, (long long) m, (long long) k, (long long) n, narrow ? 64 : 128);
     }
-    if (narrow) {
-        ggml_cuda_cutlass_gemm_launch<ggml_cutlass_mx::W6A8_128x64>(mod.w6a8_128x64, src0->data, a_sf.get(), b_q.get(), b_sf.get(), dst->data,
-            m, n, k, device, stream);
-    } else {
-        ggml_cuda_cutlass_gemm_launch<ggml_cutlass_mx::W6A8_128x128>(mod.w6a8_128x128, src0->data, a_sf.get(), b_q.get(), b_sf.get(), dst->data,
-            m, n, k, device, stream);
+    switch (src0->type) {
+        case GGML_TYPE_MXFP6_E2M3:
+            ggml_cuda_cutlass_dense_mxfp6::launch(mod.w6a8_128x128, mod.w6a8_128x64, src0->data, a_sf.get(), b_q.get(), b_sf.get(), dst->data,
+                m, n, k, device, stream);
+            break;
+        default:
+            GGML_ABORT("%s: no CUTLASS GEMM for %s", __func__, ggml_type_name(src0->type));
     }
 }
 
