@@ -21,14 +21,15 @@ struct ggml_cuda_wl_desc {
 static constexpr __host__ __device__ ggml_cuda_wl_desc ggml_cuda_wl_get_desc(ggml_type type) {
     switch (type) {
         case GGML_TYPE_MXFP6_E2M3: return {QK_MXFP6, 1, QK_MXFP6*3/4};
+        case GGML_TYPE_MXFP8_E4M3: return {QK_MXFP8_E4M3, 1, QK_MXFP8_E4M3};
         default:                   return {0, 0, 0};
     }
 }
 
-// values per row must be a multiple of this: MXFP6 rows of 512 values have 16-byte aligned value rows and scale rows
+// values per row must be a multiple of this: MXFP6 rows of 512 values have 16-byte aligned value rows and scale rows,
+// MXFP8 rows of 128 values have 16-byte aligned value rows (the MXFP8 kernels read the scale rows byte by byte)
 static constexpr __host__ __device__ int ggml_cuda_wl_row_align(ggml_type type) {
-    GGML_UNUSED(type);
-    return 512;
+    return type == GGML_TYPE_MXFP8_E4M3 ? 128 : 512;
 }
 
 // whether t (or the tensor it views) is stored in the split layout

@@ -58,6 +58,9 @@ void ggml_cuda_wl_scatter(ggml_type type, const void * src, void * dst, size_t o
         case GGML_TYPE_MXFP6_E2M3:
             wl_convert<1, QK_MXFP6*3/4, true>(src, dst, offset, size, nrows, nbpr, stream);
             break;
+        case GGML_TYPE_MXFP8_E4M3:
+            wl_convert<1, QK_MXFP8_E4M3, true>(src, dst, offset, size, nrows, nbpr, stream);
+            break;
         default:
             GGML_ABORT("%s: type %s has no split layout", __func__, ggml_type_name(type));
     }
@@ -67,6 +70,9 @@ void ggml_cuda_wl_gather(ggml_type type, const void * src, void * dst, size_t of
     switch (type) {
         case GGML_TYPE_MXFP6_E2M3:
             wl_convert<1, QK_MXFP6*3/4, false>(src, dst, offset, size, nrows, nbpr, stream);
+            break;
+        case GGML_TYPE_MXFP8_E4M3:
+            wl_convert<1, QK_MXFP8_E4M3, false>(src, dst, offset, size, nrows, nbpr, stream);
             break;
         default:
             GGML_ABORT("%s: type %s has no split layout", __func__, ggml_type_name(type));
@@ -106,16 +112,49 @@ static __global__ void k_wl_dequantize_split_mxfp6(const uint8_t * __restrict__ 
     }
 }
 
+// 4 values per thread, rows (i01, i02, i03) of a split MXFP8 weight
+template <typename dst_t>
+static __global__ void k_wl_dequantize_split_mxfp8(const uint8_t * __restrict__ vx, dst_t * __restrict__ y,
+        const int64_t ne00, const int64_t ne01, const int64_t ne0203, const uint3 ne02, const int64_t s02, const int64_t s03) {
+    const int64_t i00 = 4*((int64_t) blockDim.x*blockIdx.x + threadIdx.x);
+    if (i00 >= ne00) {
+        return;
+    }
+    const int nbpr = ne00 / QK_MXFP8_E4M3;
+
+    for (int64_t i01 = blockIdx.y; i01 < ne01; i01 += gridDim.y) {
+        for (int64_t i0203 = blockIdx.z; i0203 < ne0203; i0203 += gridDim.z) {
+            const uint2 dm = fast_div_modulo((uint32_t) i0203, ne02);
+            const int64_t i02 = dm.y;
+            const int64_t i03 = dm.x;
+
+            const uint8_t * mat = vx + (i03*s03 + i02*s02)*sizeof(block_mxfp8_e4m3);
+            const ggml_cuda_wl_row row = ggml_cuda_wl_split_row<GGML_TYPE_MXFP8_E4M3>(mat, ne01, nbpr, i01);
+            const float d = ggml_cuda_e8m0_to_fp32(row.s[i00 / QK_MXFP8_E4M3]);
+
+            dst_t * yr = y + (i0203*ne01 + i01)*ne00 + i00;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                yr[l] = ggml_cuda_cast<dst_t>(d * ggml_cuda_f8_e4m3_to_fp32(row.v[i00 + l]));
+            }
+        }
+    }
+}
+
 template <typename dst_t>
 void ggml_cuda_wl_dequantize_split(ggml_type type, const void * vx, dst_t * y, int64_t ne00, int64_t ne01, int64_t ne02, int64_t ne03,
         int64_t s02, int64_t s03, cudaStream_t stream) {
-    GGML_ASSERT(type == GGML_TYPE_MXFP6_E2M3);
-    GGML_ASSERT(ne00 % QK_MXFP6 == 0);
+    GGML_ASSERT(type == GGML_TYPE_MXFP6_E2M3 || type == GGML_TYPE_MXFP8_E4M3);
+    GGML_ASSERT(ne00 % 32 == 0);
     const int64_t ne0203 = ne02*ne03;
     const uint3 ne02_fdv = init_fastdiv_values(ne02);
     const int block_size = 256;
     const dim3 num_blocks((ne00/4 + block_size - 1) / block_size, (int) std::min(ne01, (int64_t) 65535), (int) std::min(ne0203, (int64_t) 65535));
-    k_wl_dequantize_split_mxfp6<<<num_blocks, block_size, 0, stream>>>((const uint8_t *) vx, y, ne00, ne01, ne0203, ne02_fdv, s02, s03);
+    if (type == GGML_TYPE_MXFP8_E4M3) {
+        k_wl_dequantize_split_mxfp8<<<num_blocks, block_size, 0, stream>>>((const uint8_t *) vx, y, ne00, ne01, ne0203, ne02_fdv, s02, s03);
+    } else {
+        k_wl_dequantize_split_mxfp6<<<num_blocks, block_size, 0, stream>>>((const uint8_t *) vx, y, ne00, ne01, ne0203, ne02_fdv, s02, s03);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

@@ -57,6 +57,16 @@ static __device__ __forceinline__ void dequantize_mxfp6_e2m3(const void * vx, co
     v.y = d * kvalues_mxfp6_e2m3[(u >> (sh + 6)) & 0x3F];
 }
 
+// values iqs and iqs + 1 of block ib, exact in F32 and BF16 (not always in F16)
+static __device__ __forceinline__ void dequantize_mxfp8_e4m3(const void * vx, const int64_t ib, const int iqs, float2 & v){
+    const block_mxfp8_e4m3 * x = (const block_mxfp8_e4m3 *) vx + ib;
+
+    const float d = ggml_cuda_e8m0_to_fp32(x->e);
+
+    v.x = d * ggml_cuda_f8_e4m3_to_fp32(x->qs[iqs + 0].bits);
+    v.y = d * ggml_cuda_f8_e4m3_to_fp32(x->qs[iqs + 1].bits);
+}
+
 static __device__ __forceinline__ void dequantize_q4_0(const void * vx, const int64_t ib, const int iqs, float2 & v){
     const block_q4_0 * x = (const block_q4_0 *) vx;
 

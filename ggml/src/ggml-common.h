@@ -112,6 +112,9 @@ typedef sycl::half2 ggml_half2;
 #define QI_MXFP6 (QK_MXFP6 / (4 * QR_MXFP6))
 #define QR_MXFP6 1
 
+#define QI_MXFP8_E4M3 (QK_MXFP8_E4M3 / (4 * QR_MXFP8_E4M3))
+#define QR_MXFP8_E4M3 1
+
 #define QI_NVFP4 (QK_NVFP4 / (4 * QR_NVFP4))
 #define QR_NVFP4 2
 
