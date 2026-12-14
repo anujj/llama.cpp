@@ -14991,6 +14991,37 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_mul_mat_id_block_exp(GGML_TYPE_MXFP6_E2M3, GGML_TYPE_F32, 32, 8, false, 2048, n, 512));
     }
 
+    // MXFP8 E4M3 over the CUDA kernel ranges: MMV (1-8 src1 columns), few-row (2-24), cuBLAS and CUTLASS (above), with the
+    // shapes of the Qwen4 MXFP8 weights: attention output 2048 x 4096, shared expert gate/up 512 x 2048 and down 2048 x 512,
+    // hyper-connections 256 x 8192, 8192 x 256 and 4 x 8192, linear attention alpha/beta 32 x 2048
+    for (int64_t n : {1, 2, 3, 4, 5, 7, 8, 9, 12, 16, 17, 24, 25, 32, 64, 128, 512}) {
+        for (auto mk : std::vector<std::array<int64_t, 2>>{{2048, 4096}, {512, 2048}, {2048, 512}, {256, 8192}, {8192, 256}, {32, 2048}, {4, 8192}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
+        }
+    }
+    // odd row counts, batches with broadcast, permuted src1, BF16 src1, and rows that are no multiple of 128 values (GGUF layout only)
+    for (int64_t n : {1, 3, 8, 16, 64}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 1001, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 64, n, 2048, {2, 3}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 64, n, 2048, {2, 3}, {2, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 64, n, 2048, {1, 1}, {1, 1}, {0, 2, 1, 3}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_BF16, 256, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 64, n, 160, {1, 1}, {1, 1}));
+    }
+    for (int64_t n : {1, 4, 9, 32, 512}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 16, 4, false, 512, n, 2048));
+    }
+    // per-block scales over a wide range (this model has 2^-29..2^-5): exact scale handling in every kernel
+    for (int64_t n : {1, 4, 8, 12, 16, 24, 128, 512}) {
+        test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 2048, n, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32, 8192, n,  256, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat_block_exp(GGML_TYPE_MXFP8_E4M3, GGML_TYPE_F32,  512, n, 2048, {1, 1}, {1, 1}));
+    }
+    for (bool with_bias : {false, true}) {
+        test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_MXFP8_E4M3, GGML_GLU_OP_SWIGLU, 1, 512, 2048,
+            false, 1, 1, false, with_bias, true, false, {1, 1}));
+    }
+
     // f32 -> f16 convert of src1 with a launch range past INT_MAX (qwen4 PLE conv shape, n_tokens = 2048)
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16, GGML_TYPE_F32, 1, 2048, 4, {8192, 1}, {1, 1}));
     test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F8_E4M3, GGML_TYPE_BF16, 16, 4, 3, {1, 1}, {1, 1}));
@@ -17216,6 +17247,19 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 // Test cases for performance evaluation: should be representative of real-world use cases
 static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     std::vector<std::unique_ptr<test_case>> test_cases;
+
+    // Qwen4-35B-A3B MXFP8 weights (BF16 in the MXFP6 GGUF) at decode, spec-dec and prefill batch sizes (rows x K):
+    // attention output 2048 x 4096, shared expert gate/up 512 x 2048 and down 2048 x 512, hyper-connections 256 x 8192 and 8192 x 256
+    for (ggml_type type : {GGML_TYPE_MXFP8_E4M3, GGML_TYPE_BF16}) {
+        for (int64_t n : {1, 4, 8, 16, 24, 512, 2048}) {
+            for (auto mk : std::vector<std::array<int64_t, 2>>{{2048, 4096}, {512, 2048}, {2048, 512}, {256, 8192}, {8192, 256}}) {
+                test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, mk[0], n, mk[1], {1, 1}, {1, 1}));
+            }
+        }
+        // large shapes for the bandwidth of one token
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 65536, 1, 4096, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(type, GGML_TYPE_F32, 16384, 1, 8192, {1, 1}, {1, 1}));
+    }
 
     // Qwen4-35B-A3B MXFP6 / Q8_0 weights at decode, spec-dec and prefill batch sizes (rows x K):
     // lm_head 248320 x 2048, GDN qkv 8192 x 2048, z 4096 x 2048, out 2048 x 4096, attention k/v 512 x 2048

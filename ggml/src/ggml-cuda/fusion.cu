@@ -2,6 +2,8 @@
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "cutlass-mx.cuh"
+#include "mmv-mxfp8.cuh"
+#include "weight-layout.cuh"
 #include "dsv4-hc.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
@@ -147,6 +149,15 @@ static bool ggml_cuda_should_fuse_mul_mat_vec_f(const ggml_tensor * tensor, cons
 
 
     return use_mul_mat_vec_f;
+}
+
+// MXFP8 gate and up of one token, both in the same layout
+static bool ggml_cuda_should_fuse_mul_mat_vec_mxfp8(const ggml_tensor * up, const ggml_tensor * gate) {
+    return up->op == GGML_OP_MUL_MAT && gate->op == GGML_OP_MUL_MAT && up->ne[1] == 1 &&
+        up->src[0]->type == GGML_TYPE_MXFP8_E4M3 && gate->src[0]->type == GGML_TYPE_MXFP8_E4M3 &&
+        ggml_cuda_should_use_mmv_mxfp8(up->src[0], up->src[1], up) &&
+        ggml_cuda_wl_is_split(up->src[0]) == ggml_cuda_wl_is_split(gate->src[0]) &&
+        !ggml_get_src_scale(up, 0) && !ggml_get_src_scale(gate, 0);
 }
 
 bool ggml_cuda_should_fuse_mul_mat_vec_q(const ggml_tensor * tensor) {
@@ -3025,6 +3036,20 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 break;
             }
 
+            if (ggml_cuda_should_fuse_mul_mat_vec_mxfp8(up_n, gate_n)) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate      = gate_n->src[0];
+                fusion_data.x_bias    = up_bias_tensor;
+                fusion_data.gate_bias = gate_bias_tensor;
+                fusion_data.glu_op    = ggml_get_glu_op(glu);
+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+
+                ggml_cuda_mul_mat_vec_mxfp8(*cuda_ctx, src0, src1, glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 5;
+                break;
+            }
+
             if (ggml_cuda_should_fuse_mul_mat_vec_q(up_n)) {
                 ggml_cuda_mm_fusion_args_host fusion_data{};
                 fusion_data.gate       = gate_n->src[0];
@@ -3065,6 +3090,18 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
                 fusion_data.glu_limit  = ggml_get_op_params_f32(glu, 3);
 
                 ggml_cuda_mul_mat_vec_f(*cuda_ctx, src0, src1, ids, glu, &fusion_data);
+                fused_mul_mat_vec = true;
+                fused_node_count  = 3;
+                break;
+            }
+
+            if (ggml_cuda_should_fuse_mul_mat_vec_mxfp8(up, gate)) {
+                ggml_cuda_mm_fusion_args_host fusion_data{};
+                fusion_data.gate      = gate->src[0];
+                fusion_data.glu_op    = ggml_get_glu_op(glu);
+                fusion_data.glu_limit = ggml_get_op_params_f32(glu, 3);
+
+                ggml_cuda_mul_mat_vec_mxfp8(*cuda_ctx, src0, src1, glu, &fusion_data);
                 fused_mul_mat_vec = true;
                 fused_node_count  = 3;
                 break;
