@@ -326,7 +326,7 @@ bool ggml_cuda_should_use_mmv_mxfp8(const ggml_tensor * src0, const ggml_tensor 
     if (src0->type != GGML_TYPE_MXFP8_E4M3 || src1->type != GGML_TYPE_F32 || dst->type != GGML_TYPE_F32) {
         return false;
     }
-    if (src1->ne[1] > MMV_MXFP8_MAX_COLS || src0->nb[0] != ggml_type_size(src0->type) || dst->nb[0] != sizeof(float)) {
+    if (src1->ne[1] > MMV_MXFP8_MAX_BATCH || src0->nb[0] != ggml_type_size(src0->type) || dst->nb[0] != sizeof(float)) {
         return false;
     }
     // 16 F32 src1 values per vector load
@@ -376,10 +376,17 @@ void ggml_cuda_mul_mat_vec_mxfp8(ggml_backend_cuda_context & ctx, const ggml_ten
         a.fusion.glu_limit = fusion->glu_limit;
     }
 
+    GGML_ASSERT(!has_fusion || ne11 == 1);
     cudaStream_t stream = ctx.stream();
-    if (split) {
-        mul_mat_vec_mxfp8_switch_ncols<true>(a, ne11, has_fusion, stream);
-    } else {
-        mul_mat_vec_mxfp8_switch_ncols<false>(a, ne11, has_fusion, stream);
+    for (int64_t c0 = 0; c0 < ne11; c0 += MMV_MXFP8_MAX_COLS) {
+        mmv_mxfp8_args ac = a;
+        ac.y   += c0*a.stride_col_y;
+        ac.dst += c0*a.stride_col_dst;
+        const int ncols = std::min<int64_t>(MMV_MXFP8_MAX_COLS, ne11 - c0);
+        if (split) {
+            mul_mat_vec_mxfp8_switch_ncols<true>(ac, ncols, has_fusion, stream);
+        } else {
+            mul_mat_vec_mxfp8_switch_ncols<false>(ac, ncols, has_fusion, stream);
+        }
     }
 }

@@ -2,9 +2,11 @@
 
 #include "common.cuh"
 
-// MXFP8 (E4M3 values, E8M0 scale per 32) times an F32 src1 with up to this many columns:
+// MXFP8 (E4M3 values, E8M0 scale per 32) times an F32 src1 with up to MMV_MXFP8_MAX_COLS columns per launch:
 // the E4M3 values are decoded in registers, the products and the per-block scales are in FP32.
-#define MMV_MXFP8_MAX_COLS 8
+// Up to MMV_MXFP8_MAX_BATCH columns take several launches, for the weights that few-row does not take.
+#define MMV_MXFP8_MAX_COLS  8
+#define MMV_MXFP8_MAX_BATCH 24
 
 bool ggml_cuda_should_use_mmv_mxfp8(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 

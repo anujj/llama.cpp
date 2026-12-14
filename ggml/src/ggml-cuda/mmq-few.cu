@@ -41,6 +41,7 @@ static constexpr __host__ __device__ int mmq_few_unit_size(const ggml_type type)
         case GGML_TYPE_NVFP4:   return mmq_few_unit_size_of<GGML_TYPE_NVFP4>();
         case GGML_TYPE_F8_E4M3: return QK_K;
         case GGML_TYPE_MXFP6_E2M3: return mmq_few_unit_size_of<GGML_TYPE_MXFP6_E2M3>();
+        case GGML_TYPE_MXFP8_E4M3: return mmq_few_unit_size_of<GGML_TYPE_MXFP8_E4M3>();
         default:                return 0;
     }
 }
@@ -52,9 +53,9 @@ static constexpr __host__ __device__ mmq_q8_1_ds_layout mmq_few_ds_layout(const 
 
 // Units of 256 values per ring stage: 1 for Q6_K, 3 column groups (fewer free registers) and 32-row tiles (2 blocks per SM), else 2.
 // fp4: NVFP4 with 4-bit src1, which has enough free registers for 2 units with 3 column groups.
-// F8_E4M3: 1 unit, else a block needs 72 KB of shared memory and only one fits into an SM.
+// F8_E4M3 and MXFP8: 1 unit, else a block needs 72 KB of shared memory and only one fits into an SM.
 static constexpr __host__ __device__ int mmq_few_nunits_stage(const ggml_type type, const int ncg, const int nmt, const bool fp4) {
-    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
+    return type == GGML_TYPE_Q6_K || type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_MXFP8_E4M3 || (ncg > 2 && !fp4) || nmt > 1 ? 1 : 2;
 }
 
 // A third ring stage only makes Q6_K faster, the other types get slower on large matrices.
@@ -92,6 +93,10 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
     if (type == GGML_TYPE_F8_E4M3) {
         return 16*nchunks + 64;
     }
+    // MXFP8 (split): the same, a row stride of 64 modulo 128 bytes
+    if (type == GGML_TYPE_MXFP8_E4M3) {
+        return 16*nchunks + (64 - 16*nchunks % 128 + 128) % 128;
+    }
     return mmq_few_unaligned(type, nunits_stage, split) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
 
@@ -108,9 +113,9 @@ static constexpr __host__ __device__ bool mmq_few_tall_supported(const ggml_type
 }
 
 // The MUL_MAT_ID src1 quantizer keeps the natural value order, the NVFP4 decoder needs the nvfp4 order (see quantize_mmq_few_q8_1).
-// F8_E4M3 needs FP16 src1, which has no MUL_MAT_ID quantizer.
+// F8_E4M3 and MXFP8 need FP16 src1, which has no MUL_MAT_ID quantizer.
 static constexpr __host__ __device__ bool mmq_few_id_supported(const ggml_type type) {
-    return type != GGML_TYPE_NVFP4 && type != GGML_TYPE_F8_E4M3;
+    return type != GGML_TYPE_NVFP4 && type != GGML_TYPE_F8_E4M3 && type != GGML_TYPE_MXFP8_E4M3;
 }
 
 // MUL_MAT_ID with fewer than 2 units of 256 values per warp: the warps split the rows, each warp has its own 16 rows.
@@ -713,6 +718,75 @@ static __device__ __forceinline__ void mmq_few_vec_dot_f8(const char * const (&x
     }
 }
 
+// MXFP8 (split layout): as F8_E4M3, with the E8M0 scales of the 8 blocks of 32 values of the unit at xsc (rows g and g + 8).
+// The lanes t = 0, 1 hold the first block of each 64 values, t = 2, 3 the second. Each MMA is done once per block with the
+// lanes of the other block zeroed, then the two FP32 results are scaled with their block scales: exact for all scales.
+template <int ncg>
+static __device__ __forceinline__ void mmq_few_vec_dot_mxfp8(const char * const (&xv)[2], const char * const (&xsc)[2],
+        const mmq_few_y_f16 (&yf)[ncg], float (&sum)[ncg][4]) {
+    const int  t  = threadIdx.x % 4;
+    const bool lo = t < 2;
+    const uint2 e[2] = {*(const uint2 *) xsc[0], *(const uint2 *) xsc[1]};
+
+    float acc[ncg][4] = {{0.0f}};
+#pragma unroll
+    for (int b = 0; b < QK_K/64; ++b) {
+        const int4 q0 = *(const int4 *) (xv[0] + 64*b + 16*t);
+        const int4 q1 = *(const int4 *) (xv[1] + 64*b + 16*t);
+        const int  q[2][4] = {{q0.x, q0.y, q0.z, q0.w}, {q1.x, q1.y, q1.z, q1.w}};
+
+        tile<16, 8, float> C[2][ncg];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int a[4];
+            a[0] = mmq_few_e4m3x2_to_half2(q[0][j]);
+            a[1] = mmq_few_e4m3x2_to_half2(q[1][j]);
+            a[2] = mmq_few_e4m3x2_to_half2(q[0][j] >> 16);
+            a[3] = mmq_few_e4m3x2_to_half2(q[1][j] >> 16);
+            tile<16, 8, half2> A[2];
+            int * A0 = (int *) A[0].x;
+            int * A1 = (int *) A[1].x;
+#pragma unroll
+            for (int l = 0; l < 4; ++l) {
+                A0[l] = lo ? a[l] : 0;
+                A1[l] = lo ? 0 : a[l];
+            }
+#pragma unroll
+            for (int c = 0; c < ncg; ++c) {
+                const int * h = (const int *) &yf[c].h[2*b + j/2];
+                tile<8, 8, half2> B;
+                int * Bi = (int *) B.x;
+                Bi[0] = h[2*(j % 2) + 0];
+                Bi[1] = h[2*(j % 2) + 1];
+                mma(C[0][c], A[0], B);
+                mma(C[1][c], A[1], B);
+            }
+        }
+        // block 2b and 2b + 1 of the rows g (e[0]) and g + 8 (e[1])
+        const int sh = 8*(2*b % 4);
+        const uint32_t eg = b < 2 ? e[0].x : e[0].y;
+        const uint32_t eh = b < 2 ? e[1].x : e[1].y;
+        const float d0g = ggml_cuda_e8m0_to_fp32((eg >>  sh     ) & 0xFF);
+        const float d1g = ggml_cuda_e8m0_to_fp32((eg >> (sh + 8)) & 0xFF);
+        const float d0h = ggml_cuda_e8m0_to_fp32((eh >>  sh     ) & 0xFF);
+        const float d1h = ggml_cuda_e8m0_to_fp32((eh >> (sh + 8)) & 0xFF);
+#pragma unroll
+        for (int c = 0; c < ncg; ++c) {
+            acc[c][0] += C[0][c].x[0]*d0g + C[1][c].x[0]*d1g;
+            acc[c][1] += C[0][c].x[1]*d0g + C[1][c].x[1]*d1g;
+            acc[c][2] += C[0][c].x[2]*d0h + C[1][c].x[2]*d1h;
+            acc[c][3] += C[0][c].x[3]*d0h + C[1][c].x[3]*d1h;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < ncg; ++c) {
+        sum[c][0] += yf[c].d.x*acc[c][0];
+        sum[c][1] += yf[c].d.y*acc[c][1];
+        sum[c][2] += yf[c].d.x*acc[c][2];
+        sum[c][3] += yf[c].d.y*acc[c][3];
+    }
+}
+
 template <ggml_type type, int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot(const char * const (&x)[2], const mmq_few_y_frag (&yf)[ncg], float (&sum)[ncg][4]) {
     if constexpr (type == GGML_TYPE_Q8_0 || type == GGML_TYPE_IQ4_NL) {
@@ -755,9 +829,10 @@ static __global__ void mul_mat_q_few(
     static_assert(!has_ids || (ncg == 1 && nmt == 1), "unsupported MUL_MAT_ID config");
     static_assert(!fp4 || (type == GGML_TYPE_NVFP4 && !has_ids), "4-bit src1 is only supported for NVFP4 MUL_MAT");
     static_assert(type != GGML_TYPE_F8_E4M3 || !has_ids, "F8_E4M3 is only supported for MUL_MAT");
-    static_assert(!split || type == GGML_TYPE_MXFP6_E2M3, "no split layout decoder for this type");
+    static_assert(!split || type == GGML_TYPE_MXFP6_E2M3 || type == GGML_TYPE_MXFP8_E4M3, "no split layout decoder for this type");
+    static_assert(type != GGML_TYPE_MXFP8_E4M3 || (split && !has_ids && !fp4), "MXFP8 is only supported in the split layout, for MUL_MAT");
 
-    constexpr bool f16_y = type == GGML_TYPE_F8_E4M3; // FP16 src1
+    constexpr bool f16_y = type == GGML_TYPE_F8_E4M3 || type == GGML_TYPE_MXFP8_E4M3; // FP16 src1
     using y_frag_t = std::conditional_t<fp4, mmq_few_y_fp4, std::conditional_t<f16_y, mmq_few_y_f16, mmq_few_y_frag>>;
     constexpr int y_int4 = fp4 ? MMQ_FEW_FP4_INT4 : (f16_y ? MMQ_FEW_F16_INT4 : MMQ_FEW_Q8_1_INT4);
 
@@ -937,7 +1012,11 @@ static __global__ void mul_mat_q_few(
                     const int off_sc = nunits_stage*vbytes + (nunits_stage == 1 ? (iu0*sbytes) % 16 : k*sbytes);
                     const char * const xv[2] = {xr[0] - k*unit_size + k*vbytes, xr[1] - k*unit_size + k*vbytes};
                     const char * const xsc[2] = {xr[0] - k*unit_size + off_sc, xr[1] - k*unit_size + off_sc};
-                    mmq_few_vec_dot_mxfp6<ncg, true>(xv, xsc, yf[k], sum[m]);
+                    if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
+                        mmq_few_vec_dot_mxfp8<ncg>(xv, xsc, yf[k], sum[m]);
+                    } else {
+                        mmq_few_vec_dot_mxfp6<ncg, true>(xv, xsc, yf[k], sum[m]);
+                    }
                 } else if constexpr (fp4) {
                     mmq_few_vec_dot_nvfp4_fp4<ncg>(xr, yf[k], sum[m]);
                 } else if constexpr (f16_y) {
@@ -1599,6 +1678,17 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         return;
     }
 
+    if (src0->type == GGML_TYPE_MXFP8_E4M3) {
+        GGML_ASSERT(!ids && !fusion && ggml_cuda_wl_is_split(src0));
+        GGML_ASSERT(ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
+        GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
+
+        ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_F16_INT4);
+        quantize_mmq_few_f16_cuda(src1->data, src1->type, src1_q.get(), ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
+        launch_mul_mat_q_few_switch_ncg<GGML_TYPE_MXFP8_E4M3, false, true>(src0, src1, dst, src1_q.get(), nullptr, nullptr, nullptr, 0, ncg, stream);
+        return;
+    }
+
     if (fp4) {
         GGML_ASSERT(ne11 <= MMQ_FEW_MAX_NCG*MMQ_FEW_NCOLS);
         GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
@@ -1730,6 +1820,14 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
         }
         return 0;
     }
+    // MXFP8: the E4M3 to FP16 conversion has a hardware instruction from sm_89
+    if (type == GGML_TYPE_MXFP8_E4M3) {
+        if (!blackwell_mma_available(cc) &&
+                !(cc == GGML_CUDA_CC_ADA_LOVELACE && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ADA_LOVELACE)) {
+            return 0;
+        }
+        return cc == GGML_CUDA_CC_GB10 ? 2 : 5;
+    }
     if (cc == GGML_CUDA_CC_GB10) { // tuned on DGX Spark GB10, also for MUL_MAT_ID
         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 8 : 2;
     }
@@ -1762,8 +1860,12 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if (src0->type == GGML_TYPE_NVFP4 && !ggml_cuda_mmq_prec_src1_supported(prec_requested)) {
         return false;
     }
-    // F8_E4M3: few-row converts src1 to F16, F32 and BF16 requests do not allow that
-    if (src0->type == GGML_TYPE_F8_E4M3 && (prec_requested == GGML_PREC_F32 || prec_requested == GGML_PREC_BF16)) {
+    // F8_E4M3 and MXFP8: few-row converts src1 to F16, F32 and BF16 requests do not allow that
+    if ((src0->type == GGML_TYPE_F8_E4M3 || src0->type == GGML_TYPE_MXFP8_E4M3) && (prec_requested == GGML_PREC_F32 || prec_requested == GGML_PREC_BF16)) {
+        return false;
+    }
+    // MXFP8: only the split layout, with 16-byte aligned scale rows
+    if (src0->type == GGML_TYPE_MXFP8_E4M3 && (ids || !ggml_cuda_wl_is_split(src0) || src0->ne[0] % 512 != 0)) {
         return false;
     }
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);
