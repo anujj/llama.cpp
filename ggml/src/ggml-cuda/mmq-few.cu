@@ -894,7 +894,7 @@ static __global__ void mul_mat_q_few(
                     constexpr int sbytes = mmq_few_split_sbytes(type);
                     const int64_t vrow = int64_t(nunits)*vbytes;
                     src = ic < nchunks - 1 ? x + row*vrow + int64_t(iu0)*vbytes + 16*ic :
-                                             x + nrows_x*vrow + int64_t(row)*nunits*sbytes + ((iu0*sbytes) & ~15);
+                                             x + nrows_x*vrow + ((int64_t(row)*nunits + iu0)*sbytes & ~int64_t(15));
                     cp_async_cg_16<0>(dst_stage + i*sram_stride + 16*ic, src);
                 } else if constexpr (unaligned) {
                     const int off = (uintptr_t) src % 16;
@@ -1009,9 +1009,13 @@ static __global__ void mul_mat_q_few(
                 if constexpr (split) {
                     constexpr int vbytes = mmq_few_split_vbytes(type);
                     constexpr int sbytes = mmq_few_split_sbytes(type);
-                    const int off_sc = nunits_stage*vbytes + (nunits_stage == 1 ? (iu0*sbytes) % 16 : k*sbytes);
+                    // the offset of the unit's scales in their 16 byte chunk, per row (as the stage load clamps the rows)
+                    const int rg = min(row0 + MMQ_FEW_NROWS*m + int(threadIdx.x)/4 + 0, nrows_x - 1);
+                    const int rh = min(row0 + MMQ_FEW_NROWS*m + int(threadIdx.x)/4 + 8, nrows_x - 1);
+                    const int sc0 = nunits_stage*vbytes + (nunits_stage == 1 ? int((int64_t(rg)*nunits + iu0)*sbytes % 16) : k*sbytes);
+                    const int sc1 = nunits_stage*vbytes + (nunits_stage == 1 ? int((int64_t(rh)*nunits + iu0)*sbytes % 16) : k*sbytes);
                     const char * const xv[2] = {xr[0] - k*unit_size + k*vbytes, xr[1] - k*unit_size + k*vbytes};
-                    const char * const xsc[2] = {xr[0] - k*unit_size + off_sc, xr[1] - k*unit_size + off_sc};
+                    const char * const xsc[2] = {xr[0] - k*unit_size + sc0, xr[1] - k*unit_size + sc1};
                     if constexpr (type == GGML_TYPE_MXFP8_E4M3) {
                         mmq_few_vec_dot_mxfp8<ncg>(xv, xsc, yf[k], sum[m]);
                     } else {
