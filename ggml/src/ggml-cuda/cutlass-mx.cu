@@ -688,8 +688,11 @@ bool ggml_cuda_cutlass_should_use_mul_mat(const ggml_tensor * src0, const ggml_t
     }
     switch (src0->type) {
         case GGML_TYPE_MXFP6_E2M3: return ggml_cuda_cutlass_dense_mxfp6::can_implement(m, n, k, device);
-        // weights with fewer rows than one tile (e.g. linear attention alpha/beta) stay with cuBLAS
-        case GGML_TYPE_MXFP8_E4M3: return m >= 128 && ggml_cuda_cutlass_dense_mxfp8::can_implement(m, n, k, device);
+        // weights with fewer rows than one tile (e.g. linear attention alpha/beta) stay with cuBLAS, and so do GEMMs with few
+        // 128x64 tiles (e.g. 256 x 8192 at 512 tokens), for which the BF16 GEMM of cuBLAS splits K and is faster
+        case GGML_TYPE_MXFP8_E4M3:
+            return m >= 128 && ((m + 127)/128)*((n + 63)/64) >= ggml_cuda_info().devices[device].nsm/8 &&
+                ggml_cuda_cutlass_dense_mxfp8::can_implement(m, n, k, device);
         default:                   return false;
     }
 }
