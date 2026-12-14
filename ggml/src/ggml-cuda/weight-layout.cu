@@ -112,11 +112,11 @@ static __global__ void k_wl_dequantize_split_mxfp6(const uint8_t * __restrict__ 
     }
 }
 
-// 4 values per thread, rows (i01, i02, i03) of a split MXFP8 weight
+// 16 values per thread (one block half), rows (i01, i02, i03) of a split MXFP8 weight
 template <typename dst_t>
 static __global__ void k_wl_dequantize_split_mxfp8(const uint8_t * __restrict__ vx, dst_t * __restrict__ y,
         const int64_t ne00, const int64_t ne01, const int64_t ne0203, const uint3 ne02, const int64_t s02, const int64_t s03) {
-    const int64_t i00 = 4*((int64_t) blockDim.x*blockIdx.x + threadIdx.x);
+    const int64_t i00 = 16*((int64_t) blockDim.x*blockIdx.x + threadIdx.x);
     if (i00 >= ne00) {
         return;
     }
@@ -131,11 +131,18 @@ static __global__ void k_wl_dequantize_split_mxfp8(const uint8_t * __restrict__ 
             const uint8_t * mat = vx + (i03*s03 + i02*s02)*sizeof(block_mxfp8_e4m3);
             const ggml_cuda_wl_row row = ggml_cuda_wl_split_row<GGML_TYPE_MXFP8_E4M3>(mat, ne01, nbpr, i01);
             const float d = ggml_cuda_e8m0_to_fp32(row.s[i00 / QK_MXFP8_E4M3]);
+            const int4  q = *(const int4 *) (row.v + i00);
+            const int   qi[4] = {q.x, q.y, q.z, q.w};
 
-            dst_t * yr = y + (i0203*ne01 + i01)*ne00 + i00;
+            __align__(16) dst_t v[16];
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                yr[l] = ggml_cuda_cast<dst_t>(d * ggml_cuda_f8_e4m3_to_fp32(row.v[i00 + l]));
+            for (int l = 0; l < 16; ++l) {
+                v[l] = ggml_cuda_cast<dst_t>(d * ggml_cuda_f8_e4m3_to_fp32((qi[l/4] >> (8*(l % 4))) & 0xFF));
+            }
+            int4 * yr = (int4 *) (y + (i0203*ne01 + i01)*ne00 + i00);
+#pragma unroll
+            for (int l = 0; l < (int) (16*sizeof(dst_t)/sizeof(int4)); ++l) {
+                yr[l] = ((const int4 *) v)[l];
             }
         }
     }
@@ -151,7 +158,8 @@ void ggml_cuda_wl_dequantize_split(ggml_type type, const void * vx, dst_t * y, i
     const int block_size = 256;
     const dim3 num_blocks((ne00/4 + block_size - 1) / block_size, (int) std::min(ne01, (int64_t) 65535), (int) std::min(ne0203, (int64_t) 65535));
     if (type == GGML_TYPE_MXFP8_E4M3) {
-        k_wl_dequantize_split_mxfp8<<<num_blocks, block_size, 0, stream>>>((const uint8_t *) vx, y, ne00, ne01, ne0203, ne02_fdv, s02, s03);
+        const dim3 num_blocks_mxfp8((ne00/16 + block_size - 1) / block_size, num_blocks.y, num_blocks.z);
+        k_wl_dequantize_split_mxfp8<<<num_blocks_mxfp8, block_size, 0, stream>>>((const uint8_t *) vx, y, ne00, ne01, ne0203, ne02_fdv, s02, s03);
     } else {
         k_wl_dequantize_split_mxfp6<<<num_blocks, block_size, 0, stream>>>((const uint8_t *) vx, y, ne00, ne01, ne0203, ne02_fdv, s02, s03);
     }

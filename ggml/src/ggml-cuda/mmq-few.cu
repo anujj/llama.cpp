@@ -93,9 +93,10 @@ static constexpr __host__ __device__ int mmq_few_sram_stride(const ggml_type typ
     if (type == GGML_TYPE_F8_E4M3) {
         return 16*nchunks + 64;
     }
-    // MXFP8 (split): the same, a row stride of 64 modulo 128 bytes
+    // MXFP8 (split): the 8 lanes of each phase of an 8-byte load read 32 bytes from each of 4 rows, a row stride of 32 modulo 128 bytes
+    // puts the 4 rows into different banks
     if (type == GGML_TYPE_MXFP8_E4M3) {
-        return 16*nchunks + (64 - 16*nchunks % 128 + 128) % 128;
+        return 16*nchunks + (32 - 16*nchunks % 128 + 128) % 128;
     }
     return mmq_few_unaligned(type, nunits_stage, split) && nchunks % 2 == 0 ? 16*(nchunks + 1) : 16*nchunks;
 }
@@ -118,9 +119,10 @@ static constexpr __host__ __device__ bool mmq_few_id_supported(const ggml_type t
     return type != GGML_TYPE_NVFP4 && type != GGML_TYPE_F8_E4M3 && type != GGML_TYPE_MXFP8_E4M3;
 }
 
-// MUL_MAT_ID with fewer than 2 units of 256 values per warp: the warps split the rows, each warp has its own 16 rows.
-static constexpr __host__ __device__ bool mmq_few_ksplit(const bool has_ids, const int nunits) {
-    return !has_ids || nunits >= 2*MMQ_FEW_NWARPS;
+// MUL_MAT_ID (and MXFP8 MUL_MAT, for its short rows) with fewer than 2 units of 256 values per warp: the warps split the rows,
+// each warp has its own 16 rows.
+static constexpr __host__ __device__ bool mmq_few_ksplit(const ggml_type type, const bool has_ids, const int nunits) {
+    return (!has_ids && type != GGML_TYPE_MXFP8_E4M3) || nunits >= 2*MMQ_FEW_NWARPS;
 }
 
 #if defined(CP_ASYNC_AVAILABLE)
@@ -718,64 +720,58 @@ static __device__ __forceinline__ void mmq_few_vec_dot_f8(const char * const (&x
     }
 }
 
-// MXFP8 (split layout): as F8_E4M3, with the E8M0 scales of the 8 blocks of 32 values of the unit at xsc (rows g and g + 8).
-// The lanes t = 0, 1 hold the first block of each 64 values, t = 2, 3 the second. Each MMA is done once per block with the
-// lanes of the other block zeroed, then the two FP32 results are scaled with their block scales: exact for all scales.
+// MXFP8 (split layout): FP16 m16n8k16 MMAs as for F8_E4M3, src1 in the MXFP8 order of MMQ_FEW_F16_INT4. In each block of 64 values
+// the lane takes the bytes [8t, 8t + 8) of the first block of 32 values (MMAs 0 and 1) and [32 + 8t, 32 + 8t + 8) of the second
+// (MMAs 2 and 3), so each MMA stays in one block: its FP32 result is scaled with the E8M0 scale of the block, exact for all scales.
+// xsc: the 8 scales of the unit for the rows g and g + 8.
 template <int ncg>
 static __device__ __forceinline__ void mmq_few_vec_dot_mxfp8(const char * const (&xv)[2], const char * const (&xsc)[2],
         const mmq_few_y_f16 (&yf)[ncg], float (&sum)[ncg][4]) {
-    const int  t  = threadIdx.x % 4;
-    const bool lo = t < 2;
+    const int t = threadIdx.x % 4;
     const uint2 e[2] = {*(const uint2 *) xsc[0], *(const uint2 *) xsc[1]};
 
     float acc[ncg][4] = {{0.0f}};
 #pragma unroll
     for (int b = 0; b < QK_K/64; ++b) {
-        const int4 q0 = *(const int4 *) (xv[0] + 64*b + 16*t);
-        const int4 q1 = *(const int4 *) (xv[1] + 64*b + 16*t);
-        const int  q[2][4] = {{q0.x, q0.y, q0.z, q0.w}, {q1.x, q1.y, q1.z, q1.w}};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            // block 2b + h of the rows g and g + 8
+            const int2 q0 = *(const int2 *) (xv[0] + 64*b + 32*h + 8*t);
+            const int2 q1 = *(const int2 *) (xv[1] + 64*b + 32*h + 8*t);
+            const int  q[2][2] = {{q0.x, q0.y}, {q1.x, q1.y}};
 
-        tile<16, 8, float> C[2][ncg];
+            tile<16, 8, float> C[ncg];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            int a[4];
-            a[0] = mmq_few_e4m3x2_to_half2(q[0][j]);
-            a[1] = mmq_few_e4m3x2_to_half2(q[1][j]);
-            a[2] = mmq_few_e4m3x2_to_half2(q[0][j] >> 16);
-            a[3] = mmq_few_e4m3x2_to_half2(q[1][j] >> 16);
-            tile<16, 8, half2> A[2];
-            int * A0 = (int *) A[0].x;
-            int * A1 = (int *) A[1].x;
+            for (int jj = 0; jj < 2; ++jj) {
+                const int j = 2*h + jj;
+                tile<16, 8, half2> A;
+                int * Ai = (int *) A.x;
+                Ai[0] = mmq_few_e4m3x2_to_half2(q[0][jj]);
+                Ai[1] = mmq_few_e4m3x2_to_half2(q[1][jj]);
+                Ai[2] = mmq_few_e4m3x2_to_half2(q[0][jj] >> 16);
+                Ai[3] = mmq_few_e4m3x2_to_half2(q[1][jj] >> 16);
 #pragma unroll
-            for (int l = 0; l < 4; ++l) {
-                A0[l] = lo ? a[l] : 0;
-                A1[l] = lo ? 0 : a[l];
+                for (int c = 0; c < ncg; ++c) {
+                    const int * hy = (const int *) &yf[c].h[2*b + j/2];
+                    tile<8, 8, half2> B;
+                    int * Bi = (int *) B.x;
+                    Bi[0] = hy[2*(j % 2) + 0];
+                    Bi[1] = hy[2*(j % 2) + 1];
+                    mma(C[c], A, B);
+                }
             }
+            const int      ib = 2*b + h;
+            const uint32_t eg = ib < 4 ? e[0].x : e[0].y;
+            const uint32_t eh = ib < 4 ? e[1].x : e[1].y;
+            const float    dg = ggml_cuda_e8m0_to_fp32((eg >> (8*(ib % 4))) & 0xFF);
+            const float    dh = ggml_cuda_e8m0_to_fp32((eh >> (8*(ib % 4))) & 0xFF);
 #pragma unroll
             for (int c = 0; c < ncg; ++c) {
-                const int * h = (const int *) &yf[c].h[2*b + j/2];
-                tile<8, 8, half2> B;
-                int * Bi = (int *) B.x;
-                Bi[0] = h[2*(j % 2) + 0];
-                Bi[1] = h[2*(j % 2) + 1];
-                mma(C[0][c], A[0], B);
-                mma(C[1][c], A[1], B);
+                acc[c][0] += C[c].x[0]*dg;
+                acc[c][1] += C[c].x[1]*dg;
+                acc[c][2] += C[c].x[2]*dh;
+                acc[c][3] += C[c].x[3]*dh;
             }
-        }
-        // block 2b and 2b + 1 of the rows g (e[0]) and g + 8 (e[1])
-        const int sh = 8*(2*b % 4);
-        const uint32_t eg = b < 2 ? e[0].x : e[0].y;
-        const uint32_t eh = b < 2 ? e[1].x : e[1].y;
-        const float d0g = ggml_cuda_e8m0_to_fp32((eg >>  sh     ) & 0xFF);
-        const float d1g = ggml_cuda_e8m0_to_fp32((eg >> (sh + 8)) & 0xFF);
-        const float d0h = ggml_cuda_e8m0_to_fp32((eh >>  sh     ) & 0xFF);
-        const float d1h = ggml_cuda_e8m0_to_fp32((eh >> (sh + 8)) & 0xFF);
-#pragma unroll
-        for (int c = 0; c < ncg; ++c) {
-            acc[c][0] += C[0][c].x[0]*d0g + C[1][c].x[0]*d1g;
-            acc[c][1] += C[0][c].x[1]*d0g + C[1][c].x[1]*d1g;
-            acc[c][2] += C[0][c].x[2]*d0h + C[1][c].x[2]*d1h;
-            acc[c][3] += C[0][c].x[3]*d0h + C[1][c].x[3]*d1h;
         }
     }
 #pragma unroll
@@ -850,7 +846,7 @@ static __global__ void mul_mat_q_few(
     extern __shared__ char data_mmq_few[];
     char * ring = data_mmq_few + threadIdx.y*nstages*nbytes_stage;
 
-    const bool ksplit   = mmq_few_ksplit(has_ids, nunits);
+    const bool ksplit   = mmq_few_ksplit(type, has_ids, nunits);
     const int  row0_blk = blockIdx.x*(ksplit ? nrows : nwarps*nrows);
     const int  row0     = ksplit ? row0_blk : row0_blk + threadIdx.y*nrows;
     const int  iu_begin = ksplit ? nunits_stage*threadIdx.y : 0;
@@ -1478,7 +1474,7 @@ static void launch_mul_mat_q_few(const ggml_tensor * src0, const ggml_tensor * s
 
     const bool x_is_constant = mmq_few_is_constant(src0);
 
-    const int  nrows_blk = (mmq_few_ksplit(has_ids, nunits) ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;
+    const int  nrows_blk = (mmq_few_ksplit(type, has_ids, nunits) ? 1 : MMQ_FEW_NWARPS)*nmt*MMQ_FEW_NROWS;
     const dim3 block_nums((ne01 + nrows_blk - 1) / nrows_blk, has_ids ? npairs_max : ne12, ne13);
     const dim3 block_dims(warp_size, MMQ_FEW_NWARPS, 1);
     const ggml_cuda_kernel_launch_params params(block_nums, block_dims, nbytes_shared, stream);
@@ -1688,7 +1684,8 @@ void ggml_cuda_mul_mat_q_few(ggml_backend_cuda_context & ctx, const ggml_tensor 
         GGML_ASSERT(ne12 % ne02 == 0 && ne13 % ne03 == 0);
 
         ggml_cuda_pool_alloc<int4> src1_q(ctx.pool(), int64_t(ne12)*ne13*nunits*ncg*MMQ_FEW_F16_INT4);
-        quantize_mmq_few_f16_cuda(src1->data, src1->type, src1_q.get(), ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream);
+        quantize_mmq_few_f16_cuda(src1->data, src1->type, src1_q.get(), ne10, nb11/nb10, nb12/nb10, nb13/nb10, ne11, ne12, ne13, stream,
+            /*mxfp8_order =*/ true);
         launch_mul_mat_q_few_switch_ncg<GGML_TYPE_MXFP8_E4M3, false, true>(src0, src1, dst, src1_q.get(), nullptr, nullptr, nullptr, 0, ncg, stream);
         return;
     }
@@ -1793,8 +1790,8 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
     if (cc == GGML_CUDA_CC_GB10 && ggml_cuda_highest_compiled_arch(cc) != GGML_CUDA_CC_GB10) {
         return 0;
     }
-    // with fewer than 8 units of 256 values per row the warps idle, MMVQ and MMQ are better there (MUL_MAT_ID splits the rows instead)
-    if (mmq_few_unit_size(type) == 0 || (!has_ids && ne00 < 8*QK_K)) {
+    // with fewer than 8 units of 256 values per row the warps idle, MMVQ and MMQ are better there (MUL_MAT_ID and MXFP8 split the rows instead)
+    if (mmq_few_unit_size(type) == 0 || (!has_ids && ne00 < 8*QK_K && type != GGML_TYPE_MXFP8_E4M3)) {
         return 0;
     }
     if (has_ids && !mmq_few_id_supported(type)) {
@@ -1830,7 +1827,7 @@ static int ggml_cuda_mmq_few_min_ncols(const ggml_type type, const int cc, const
                 !(cc == GGML_CUDA_CC_ADA_LOVELACE && ggml_cuda_highest_compiled_arch(cc) == GGML_CUDA_CC_ADA_LOVELACE)) {
             return 0;
         }
-        return cc == GGML_CUDA_CC_GB10 ? 2 : 5;
+        return 2;
     }
     if (cc == GGML_CUDA_CC_GB10) { // tuned on DGX Spark GB10, also for MUL_MAT_ID
         return type == GGML_TYPE_IQ4_XS || type == GGML_TYPE_IQ4_NL ? 8 : 2;
@@ -1868,8 +1865,8 @@ bool ggml_cuda_should_use_mmq_few(const ggml_tensor * src0, const ggml_tensor * 
     if ((src0->type == GGML_TYPE_F8_E4M3 || src0->type == GGML_TYPE_MXFP8_E4M3) && (prec_requested == GGML_PREC_F32 || prec_requested == GGML_PREC_BF16)) {
         return false;
     }
-    // MXFP8: only the split layout, with 16-byte aligned scale rows
-    if (src0->type == GGML_TYPE_MXFP8_E4M3 && (ids || !ggml_cuda_wl_is_split(src0) || src0->ne[0] % 512 != 0)) {
+    // MXFP8: only the split layout. 3 column groups only for 512 rows or more, below cuBLAS is faster.
+    if (src0->type == GGML_TYPE_MXFP8_E4M3 && (ids || !ggml_cuda_wl_is_split(src0) || (ncols > 2*MMQ_FEW_NCOLS && src0->ne[1] < 512))) {
         return false;
     }
     const bool fp4       = !ids && mmq_few_use_fp4(src0->type, prec_requested, cc);

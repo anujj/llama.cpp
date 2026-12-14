@@ -1027,7 +1027,7 @@ void quantize_mmq_few_nvfp4_cuda(
 template <typename src_t>
 static __global__ void quantize_mmq_few_f16(
         const src_t * x_ptr, void * vy_ptr, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int ne1, const int ne2) {
+        const int ne1, const int ne2, const bool mxfp8_order) {
     ggml_cuda_pdl_lc();
     const src_t * GGML_CUDA_RESTRICT x  = x_ptr;
     int4        * GGML_CUDA_RESTRICT vy = (int4 *) vy_ptr;
@@ -1066,8 +1066,8 @@ static __global__ void quantize_mmq_few_f16(
     const int g  = blockIdx.x % MMQ_FEW_NCOLS; // column in group
     const int iv = threadIdx.x % WARP_SIZE;    // the values [8iv, 8iv + 8) of the unit
     const int b  = iv / 8;                     // block of 64 values
-    const int t  = (iv % 8) / 2;
-    const int q  = iv % 2;
+    const int t  = mxfp8_order ? iv % 4       : (iv % 8) / 2;
+    const int q  = mxfp8_order ? (iv % 8) / 4 : iv % 2;
     int4 * yg = vy + ((blockIdx.z*(ne00/QK_K) + i0/QK_K)*(gridDim.x/MMQ_FEW_NCOLS) + blockIdx.x/MMQ_FEW_NCOLS)*MMQ_FEW_F16_INT4;
     yg[(2*b + q)*WARP_SIZE + 4*g + t] = *(const int4 *) h;
     if (iv == 0) {
@@ -1077,7 +1077,7 @@ static __global__ void quantize_mmq_few_f16(
 
 void quantize_mmq_few_f16_cuda(
         const void * x, const ggml_type type_src1, void * vy, const int64_t ne00, const int64_t s01, const int64_t s02, const int64_t s03,
-        const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream) {
+        const int64_t ne1, const int64_t ne2, const int64_t ne3, cudaStream_t stream, const bool mxfp8_order) {
     GGML_ASSERT(ne00 % QK_K == 0);
 
     const int64_t block_num_y = (ne00 + 8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ - 1) / (8*CUDA_QUANTIZE_BLOCK_SIZE_MMQ);
@@ -1086,7 +1086,7 @@ void quantize_mmq_few_f16_cuda(
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(num_blocks, block_size, 0, stream);
     quantize_launch_typed(x, type_src1, [&](auto * x_t) {
         using src_t = std::remove_cv_t<std::remove_pointer_t<decltype(x_t)>>;
-        ggml_cuda_kernel_launch(quantize_mmq_few_f16<src_t>, launch_params, x_t, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2);
+        ggml_cuda_kernel_launch(quantize_mmq_few_f16<src_t>, launch_params, x_t, vy, ne00, s01, s02, s03, (int) ne1, (int) ne2, mxfp8_order);
     });
 }
 

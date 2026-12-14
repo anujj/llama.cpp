@@ -12,31 +12,37 @@ static __device__ __forceinline__ float2 mmv_mxfp8_e4m3x2_to_float2(const int q)
 #endif // defined(FP8_AVAILABLE) && !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
 }
 
-// 16 E4M3 values of one row from value k and the scale of their block.
+// vpt (8 or 16) E4M3 values of one row from value k and the scale of their block.
 // split: values and scales of the row in the split layout; else row is the first block of the row in the GGUF layout.
-template <bool split>
-static __device__ __forceinline__ void mmv_mxfp8_load(const uint8_t * row_v, const uint8_t * row_s, const int k, float (&x)[16], float & d) {
-    int q[4];
+template <int vpt, bool split>
+static __device__ __forceinline__ void mmv_mxfp8_load(const uint8_t * row_v, const uint8_t * row_s, const int k, float (&x)[vpt], float & d) {
+    int q[vpt/4];
     if constexpr (split) {
-        const int4 v = *(const int4 *) (row_v + k);
-        q[0] = v.x;
-        q[1] = v.y;
-        q[2] = v.z;
-        q[3] = v.w;
+        if constexpr (vpt == 16) {
+            const int4 v = *(const int4 *) (row_v + k);
+            q[0] = v.x;
+            q[1] = v.y;
+            q[2] = v.z;
+            q[3] = v.w;
+        } else {
+            const int2 v = *(const int2 *) (row_v + k);
+            q[0] = v.x;
+            q[1] = v.y;
+        }
         d = ggml_cuda_e8m0_to_fp32(row_s[k/QK_MXFP8_E4M3]);
     } else {
         // GGUF blocks are 33 bytes long, the values are not aligned
         const block_mxfp8_e4m3 * b = (const block_mxfp8_e4m3 *) row_v + k/QK_MXFP8_E4M3;
         const uint8_t * p = (const uint8_t *) b->qs + k % QK_MXFP8_E4M3;
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
+        for (int i = 0; i < vpt/4; ++i) {
             q[i] = p[4*i] | (p[4*i + 1] << 8) | (p[4*i + 2] << 16) | (p[4*i + 3] << 24);
         }
         d = ggml_cuda_e8m0_to_fp32(b->e);
         GGML_UNUSED(row_s);
     }
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < vpt/4; ++i) {
         const float2 lo = mmv_mxfp8_e4m3x2_to_float2(q[i]);
         const float2 hi = mmv_mxfp8_e4m3x2_to_float2(q[i] >> 16);
         x[4*i + 0] = lo.x;
@@ -46,33 +52,23 @@ static __device__ __forceinline__ void mmv_mxfp8_load(const uint8_t * row_v, con
     }
 }
 
-static __device__ __forceinline__ float mmv_mxfp8_dot16(const float (&x)[16], const float4 * y) {
-    const float4 y0 = y[0];
-    const float4 y1 = y[1];
-    const float4 y2 = y[2];
-    const float4 y3 = y[3];
-    float sum = x[0]*y0.x;
-    sum = fmaf(x[ 1], y0.y, sum);
-    sum = fmaf(x[ 2], y0.z, sum);
-    sum = fmaf(x[ 3], y0.w, sum);
-    sum = fmaf(x[ 4], y1.x, sum);
-    sum = fmaf(x[ 5], y1.y, sum);
-    sum = fmaf(x[ 6], y1.z, sum);
-    sum = fmaf(x[ 7], y1.w, sum);
-    sum = fmaf(x[ 8], y2.x, sum);
-    sum = fmaf(x[ 9], y2.y, sum);
-    sum = fmaf(x[10], y2.z, sum);
-    sum = fmaf(x[11], y2.w, sum);
-    sum = fmaf(x[12], y3.x, sum);
-    sum = fmaf(x[13], y3.y, sum);
-    sum = fmaf(x[14], y3.z, sum);
-    sum = fmaf(x[15], y3.w, sum);
+template <int vpt>
+static __device__ __forceinline__ float mmv_mxfp8_dot(const float (&x)[vpt], const float4 * y) {
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < vpt/4; ++i) {
+        const float4 yi = y[i];
+        sum = fmaf(x[4*i + 0], yi.x, sum);
+        sum = fmaf(x[4*i + 1], yi.y, sum);
+        sum = fmaf(x[4*i + 2], yi.z, sum);
+        sum = fmaf(x[4*i + 3], yi.w, sum);
+    }
     return sum;
 }
 
-// Each thread takes 16 values of rows_per_block rows per step, the nwarps warps of a CUDA block split the row length.
+// Each thread takes vpt values of rows_per_block rows per step, the nwarps warps of a CUDA block split the row length.
 // has_fusion: the gate rows of fusion.gate too, then dst = x row * GLU(gate row), only with ncols_dst == 1.
-template <int ncols_dst, int rows_per_block, int nwarps, bool split, bool has_fusion>
+template <int ncols_dst, int rows_per_block, int nwarps, int vpt, bool split, bool has_fusion>
 static __global__ void mul_mat_vec_mxfp8(
         const uint8_t * __restrict__ x, const float * __restrict__ y, float * __restrict__ dst, const ggml_cuda_mm_fusion_args_device fusion,
         const int ncols_x, const int nrows_x, const int stride_row_x, const int stride_col_y, const int stride_col_dst,
@@ -128,27 +124,27 @@ static __global__ void mul_mat_vec_mxfp8(
 
     ggml_cuda_pdl_sync();
 
-    for (int k = 16*tid; k < ncols_x; k += 16*nthreads) {
-        float xv[rows_per_block][16];
+    for (int k = vpt*tid; k < ncols_x; k += vpt*nthreads) {
+        float xv[rows_per_block][vpt];
         float xd[rows_per_block];
 #pragma unroll
         for (int r = 0; r < rows_per_block; ++r) {
-            mmv_mxfp8_load<split>(row_v[r], row_s[r], k, xv[r], xd[r]);
+            mmv_mxfp8_load<vpt, split>(row_v[r], row_s[r], k, xv[r], xd[r]);
         }
 #pragma unroll
         for (int c = 0; c < ncols_dst; ++c) {
             const float4 * yc = (const float4 *) (y + c*stride_col_y + k);
 #pragma unroll
             for (int r = 0; r < rows_per_block; ++r) {
-                sum[c][r] = fmaf(mmv_mxfp8_dot16(xv[r], yc), xd[r], sum[c][r]);
+                sum[c][r] = fmaf(mmv_mxfp8_dot<vpt>(xv[r], yc), xd[r], sum[c][r]);
             }
         }
         if constexpr (has_fusion) {
             const float4 * yc = (const float4 *) (y + k);
 #pragma unroll
             for (int r = 0; r < rows_per_block; ++r) {
-                mmv_mxfp8_load<split>(gate_v[r], gate_s[r], k, xv[r], xd[r]);
-                sum_gate[r] = fmaf(mmv_mxfp8_dot16(xv[r], yc), xd[r], sum_gate[r]);
+                mmv_mxfp8_load<vpt, split>(gate_v[r], gate_s[r], k, xv[r], xd[r]);
+                sum_gate[r] = fmaf(mmv_mxfp8_dot<vpt>(xv[r], yc), xd[r], sum_gate[r]);
             }
         }
     }
@@ -268,37 +264,32 @@ struct mmv_mxfp8_args {
     int nchannels_dst, nsamples_dst;
 };
 
-template <int ncols_dst, int rows_per_block, int nwarps, bool split, bool has_fusion>
+template <int ncols_dst, int rows_per_block, int nwarps, int vpt, bool split, bool has_fusion>
 static void launch_mul_mat_vec_mxfp8(const mmv_mxfp8_args & a, cudaStream_t stream) {
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
     const dim3 block_nums((a.nrows_x + rows_per_block - 1)/rows_per_block, a.nchannels_dst, a.nsamples_dst);
     const dim3 block_dims(warp_size, nwarps, 1);
     const ggml_cuda_kernel_launch_params launch_params(block_nums, block_dims, 0, stream);
-    ggml_cuda_kernel_launch(mul_mat_vec_mxfp8<ncols_dst, rows_per_block, nwarps, split, has_fusion>, launch_params,
+    ggml_cuda_kernel_launch(mul_mat_vec_mxfp8<ncols_dst, rows_per_block, nwarps, vpt, split, has_fusion>, launch_params,
         a.x, a.y, a.dst, a.fusion, a.ncols_x, a.nrows_x, a.stride_row_x, a.stride_col_y, a.stride_col_dst,
         a.channel_ratio, a.stride_channel_x, a.stride_channel_y, a.stride_channel_dst,
         a.sample_ratio, a.stride_sample_x, a.stride_sample_y, a.stride_sample_dst);
 }
 
-// warps per CUDA block: at least one step of 16 values per thread
-template <int ncols_dst, int rows_per_block, bool split, bool has_fusion>
-static void mul_mat_vec_mxfp8_switch_nwarps(const mmv_mxfp8_args & a, cudaStream_t stream) {
-    if (a.ncols_x >= 2048) {
-        launch_mul_mat_vec_mxfp8<ncols_dst, rows_per_block, 4, split, has_fusion>(a, stream);
-    } else if (a.ncols_x >= 1024) {
-        launch_mul_mat_vec_mxfp8<ncols_dst, rows_per_block, 2, split, has_fusion>(a, stream);
-    } else {
-        launch_mul_mat_vec_mxfp8<ncols_dst, rows_per_block, 1, split, has_fusion>(a, stream);
-    }
-}
-
+// warps and values per thread so that every thread has at least one step: short rows take 8 values per thread,
+// 2 rows per CUDA block for several src1 columns or short rows, as for MMVQ
 template <int ncols_dst, bool split, bool has_fusion>
 static void mul_mat_vec_mxfp8_switch_rows(const mmv_mxfp8_args & a, cudaStream_t stream) {
-    // 2 rows per CUDA block for several src1 columns or short rows, as for MMVQ
-    if (ncols_dst > 1 || a.ncols_x <= 1024) {
-        mul_mat_vec_mxfp8_switch_nwarps<ncols_dst, 2, split, has_fusion>(a, stream);
+    if (a.ncols_x < 512) {
+        launch_mul_mat_vec_mxfp8<ncols_dst, 2, 1,  8, split, has_fusion>(a, stream);
+    } else if (a.ncols_x < 1024) {
+        launch_mul_mat_vec_mxfp8<ncols_dst, 2, 2,  8, split, has_fusion>(a, stream);
+    } else if (a.ncols_x < 2048) {
+        launch_mul_mat_vec_mxfp8<ncols_dst, 2, 2, 16, split, has_fusion>(a, stream);
+    } else if (ncols_dst > 1) {
+        launch_mul_mat_vec_mxfp8<ncols_dst, 2, 4, 16, split, has_fusion>(a, stream);
     } else {
-        mul_mat_vec_mxfp8_switch_nwarps<ncols_dst, 1, split, has_fusion>(a, stream);
+        launch_mul_mat_vec_mxfp8<ncols_dst, 1, 4, 16, split, has_fusion>(a, stream);
     }
 }
 
