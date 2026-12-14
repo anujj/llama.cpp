@@ -25,15 +25,18 @@ static constexpr __host__ __device__ ggml_cuda_wl_desc ggml_cuda_wl_get_desc(ggm
     }
 }
 
-// rows must be a multiple of 512 values: 16-byte aligned value rows and scale rows
-#define GGML_CUDA_WL_ROW_ALIGN 512
+// values per row must be a multiple of this: MXFP6 rows of 512 values have 16-byte aligned value rows and scale rows
+static constexpr __host__ __device__ int ggml_cuda_wl_row_align(ggml_type type) {
+    GGML_UNUSED(type);
+    return 512;
+}
 
 // whether t (or the tensor it views) is stored in the split layout
 bool ggml_cuda_wl_is_split(const ggml_tensor * t);
 
 // whether a tensor of this type and row length can be stored in the split layout
 static inline bool ggml_cuda_wl_supported(ggml_type type, int64_t ne0) {
-    return ggml_cuda_wl_get_desc(type).qk > 0 && ne0 % GGML_CUDA_WL_ROW_ALIGN == 0;
+    return ggml_cuda_wl_get_desc(type).qk > 0 && ne0 % ggml_cuda_wl_row_align(type) == 0;
 }
 
 // the scales of the first matrix of t if t is stored in the split layout, else nullptr
