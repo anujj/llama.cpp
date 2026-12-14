@@ -40,6 +40,10 @@ static inline bool ggml_cuda_wl_supported(ggml_type type, int64_t ne0) {
     return ggml_cuda_wl_get_desc(type).qk > 0 && ne0 % ggml_cuda_wl_row_align(type) == 0;
 }
 
+// MXFP8 weights in the split layout (2D, at least 128 rows, with CUTLASS) also keep their scales in the CUTLASS layout after the
+// tensor, written with the tensor: the scales for the CUTLASS GEMM without a re-tile per call. nullptr for other tensors and views.
+const void * ggml_cuda_wl_tiled_scales(const ggml_tensor * t);
+
 // the scales of the first matrix of t if t is stored in the split layout, else nullptr
 static inline const char * ggml_cuda_wl_scales(const ggml_tensor * t) {
     if (!ggml_cuda_wl_is_split(t)) {

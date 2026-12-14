@@ -697,6 +697,11 @@ bool ggml_cuda_cutlass_should_use_mul_mat(const ggml_tensor * src0, const ggml_t
     }
 }
 
+void ggml_cuda_cutlass_retile_weight_scales(const ggml_tensor * w, void * sf, cudaStream_t stream) {
+    GGML_ASSERT(ggml_cuda_wl_is_split(w) && w->ne[2] == 1 && w->ne[3] == 1);
+    ggml_cuda_cutlass_retile_sf((const uint8_t *) ggml_cuda_wl_scales(w), (uint8_t *) sf, w->ne[1], w->ne[0], stream);
+}
+
 void ggml_cuda_cutlass_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     const int64_t m = src0->ne[1];
     const int64_t k = src0->ne[0];
@@ -709,8 +714,14 @@ void ggml_cuda_cutlass_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tenso
     ggml_cuda_pool_alloc<uint8_t> b_sf(ctx.pool(), GGML_PAD(n, 128)*(k/32));
     ggml_cuda_cutlass_quantize_src1(src1, b_q.get(), b_sf.get(), stream);
 
-    ggml_cuda_pool_alloc<uint8_t> a_sf(ctx.pool(), GGML_PAD(m, 128)*(k/32));
-    ggml_cuda_cutlass_retile_sf((const uint8_t *) ggml_cuda_wl_scales(src0), a_sf.get(), m, k, stream);
+    // the weight scales in the CUTLASS layout: kept with MXFP8 weights (ggml_cuda_wl_tiled_scales), else re-tiled here
+    const void * a_sf_kept = ggml_cuda_wl_tiled_scales(src0);
+    ggml_cuda_pool_alloc<uint8_t> a_sf(ctx.pool());
+    if (a_sf_kept == nullptr) {
+        a_sf.alloc(GGML_PAD(m, 128)*(k/32));
+        ggml_cuda_cutlass_retile_sf((const uint8_t *) ggml_cuda_wl_scales(src0), a_sf.get(), m, k, stream);
+    }
+    const void * a_sf_ptr = a_sf_kept ? a_sf_kept : a_sf.get();
 
     const cutlass_mx_module & mod = ggml_cuda_cutlass_get_module(device);
     const bool narrow = ggml_cuda_cutlass_narrow_tile(m, n, device);
@@ -719,11 +730,11 @@ void ggml_cuda_cutlass_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tenso
     }
     switch (src0->type) {
         case GGML_TYPE_MXFP6_E2M3:
-            ggml_cuda_cutlass_dense_mxfp6::launch(mod.w6a8_128x128, mod.w6a8_128x64, src0->data, a_sf.get(), b_q.get(), b_sf.get(), dst->data,
+            ggml_cuda_cutlass_dense_mxfp6::launch(mod.w6a8_128x128, mod.w6a8_128x64, src0->data, a_sf_ptr, b_q.get(), b_sf.get(), dst->data,
                 m, n, k, device, stream);
             break;
         case GGML_TYPE_MXFP8_E4M3:
-            ggml_cuda_cutlass_dense_mxfp8::launch(mod.w8a8_128x128, mod.w8a8_128x64, src0->data, a_sf.get(), b_q.get(), b_sf.get(), dst->data,
+            ggml_cuda_cutlass_dense_mxfp8::launch(mod.w8a8_128x128, mod.w8a8_128x64, src0->data, a_sf_ptr, b_q.get(), b_sf.get(), dst->data,
                 m, n, k, device, stream);
             break;
         default:
@@ -746,6 +757,11 @@ bool ggml_cuda_cutlass_should_use_mul_mat_id(const ggml_tensor * src0, const ggm
 void ggml_cuda_cutlass_mul_mat_id(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * ids,
         ggml_tensor * dst) {
     GGML_UNUSED_VARS(ctx, src0, src1, ids, dst);
+    GGML_ABORT("built without GGML_CUDA_CUTLASS");
+}
+
+void ggml_cuda_cutlass_retile_weight_scales(const ggml_tensor * w, void * sf, cudaStream_t stream) {
+    GGML_UNUSED_VARS(w, sf, stream);
     GGML_ABORT("built without GGML_CUDA_CUTLASS");
 }
 

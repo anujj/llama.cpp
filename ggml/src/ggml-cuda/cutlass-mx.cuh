@@ -11,6 +11,9 @@ bool ggml_cuda_cutlass_available(int device);
 // whether a MUL_MAT goes to CUTLASS
 bool ggml_cuda_cutlass_should_use_mul_mat(const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst);
 
+// the scales of the 2D split weight w in the CUTLASS layout, to sf (GGML_PAD(w->ne[1], 128)*w->ne[0]/32 bytes)
+void ggml_cuda_cutlass_retile_weight_scales(const ggml_tensor * w, void * sf, cudaStream_t stream);
+
 void ggml_cuda_cutlass_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst);
 
 // whether a MUL_MAT_ID goes to CUTLASS (one grouped GEMM over the experts)

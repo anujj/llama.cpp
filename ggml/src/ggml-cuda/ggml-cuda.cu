@@ -1422,6 +1422,32 @@ bool ggml_cuda_wl_is_split(const ggml_tensor * t) {
     return base->buffer && ggml_backend_buffer_is_cuda_wl(base->buffer) && ggml_cuda_wl_supported(base->type, base->ne[0]);
 }
 
+static bool ggml_cuda_wl_tiled_scales_supported(const ggml_tensor * t, const int device) {
+    return t->type == GGML_TYPE_MXFP8_E4M3 && ggml_cuda_wl_supported(t->type, t->ne[0]) && t->ne[1] >= 128 && t->ne[2] == 1 && t->ne[3] == 1 &&
+        ggml_cuda_cutlass_available(device);
+}
+
+// the tensor with its padding, then (128-byte aligned) its scales in the CUTLASS layout
+static size_t ggml_backend_cuda_wl_buffer_type_get_alloc_size(ggml_backend_buffer_type_t buft, const ggml_tensor * tensor) {
+    const size_t size   = ggml_backend_cuda_buffer_type_get_alloc_size(buft, tensor);
+    const int    device = ((ggml_backend_cuda_buffer_type_context *) buft->context)->device;
+    if (tensor->view_src == nullptr && ggml_cuda_wl_tiled_scales_supported(tensor, device)) {
+        return GGML_PAD(size, 128) + GGML_PAD(tensor->ne[1], 128)*(tensor->ne[0]/QK_MXFP8_E4M3);
+    }
+    return size;
+}
+
+const void * ggml_cuda_wl_tiled_scales(const ggml_tensor * t) {
+    if (t->view_src != nullptr || !t->buffer || !ggml_backend_buffer_is_cuda_wl(t->buffer)) {
+        return nullptr;
+    }
+    const int device = ((ggml_backend_cuda_buffer_type_context *) t->buffer->buft->context)->device;
+    if (!ggml_cuda_wl_tiled_scales_supported(t, device)) {
+        return nullptr;
+    }
+    return (const char *) t->data + GGML_PAD(ggml_backend_cuda_buffer_type_get_alloc_size(t->buffer->buft, t), 128);
+}
+
 // [offset, offset + size) of the GGUF layout of tensor from or to the host, through the staging buffer, in the order of stream
 static void ggml_cuda_wl_copy_tensor(ggml_backend_buffer_t buffer, const ggml_tensor * tensor, void * data, size_t offset, size_t size,
         bool to_device, cudaStream_t stream) {
@@ -1447,6 +1473,11 @@ static void ggml_cuda_wl_copy_tensor(ggml_backend_buffer_t buffer, const ggml_te
             ggml_cuda_wl_gather(tensor->type, tensor->data, staging, offset + done, n, nrows, nbpr, stream);
             CUDA_CHECK(cudaMemcpyAsync((char *) data + done, staging, n, cudaMemcpyDeviceToHost, stream));
         }
+    }
+    // after each write the kept CUTLASS scales of the whole tensor, the last write leaves them complete
+    const void * tiled = to_device ? ggml_cuda_wl_tiled_scales(tensor) : nullptr;
+    if (tiled != nullptr) {
+        ggml_cuda_cutlass_retile_weight_scales(tensor, const_cast<void *>(tiled), stream);
     }
 }
 
@@ -1516,7 +1547,7 @@ static const ggml_backend_buffer_type_i ggml_backend_cuda_wl_buffer_type_interfa
     /* .alloc_buffer_n      = */ NULL,
     /* .get_alignment       = */ ggml_backend_cuda_buffer_type_get_alignment,
     /* .get_max_size        = */ NULL,
-    /* .get_alloc_size      = */ ggml_backend_cuda_buffer_type_get_alloc_size,
+    /* .get_alloc_size      = */ ggml_backend_cuda_wl_buffer_type_get_alloc_size,
     /* .get_alloc_size_n    = */ NULL,
     /* .is_host             = */ NULL,
 };
