@@ -71,18 +71,20 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
     const int bidy = blockIdx.y;
     const int bidz = blockIdx.z;
 
+    // the last tile ends at n_t (n_t >= split_n_t) and can overlap the previous tile, it only writes its own tokens
+    const int64_t t0 = min(bidz * split_n_t, n_t - split_n_t);
+
     const T *     x_block = (const T *) ((const char *) src0 + bidx * src0_nb2 + bidy * split_d_inner * src0_nb1 +
-                                         bidz * split_n_t * src0_nb0);
+                                         t0 * src0_nb0);
     const float * w_block = (const float *) ((const char *) src1 + bidy * split_d_inner * src1_nb1);
     T *           y_block =
-        (T *) ((char *) dst + bidx * dst_nb2 + bidz * split_n_t * dst_nb1 + bidy * split_d_inner * dst_nb0);
+        (T *) ((char *) dst + bidx * dst_nb2 + t0 * dst_nb1 + bidy * split_d_inner * dst_nb0);
 
     const int stride_x = src0_nb1 / sizeof(T);
     const int stride_w = src1_nb1 / sizeof(float);
     const int stride_y = dst_nb1 / sizeof(T);
 
-    const int64_t local_n_t = min(split_n_t, n_t - bidz * split_n_t);
-    const int     n_cols    = d_conv - 1 + split_n_t;
+    const int n_cols = d_conv - 1 + split_n_t;
 
     extern __shared__ float smem[];
 
@@ -115,7 +117,7 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
     float b = bias != nullptr ? bias[bidy * split_d_inner + tid] : 0.0f;
 
     // Compute from shared memory
-    for (int64_t i = 0; i < local_n_t; i++) {
+    for (int64_t i = bidz * split_n_t - t0; i < split_n_t; i++) {
         float sumf = 0.0f;
 #pragma unroll
         for (size_t j = 0; j < d_conv; j++) {
@@ -223,13 +225,13 @@ static void ssm_conv_cuda(const T * src0, const float * src1, const float * bias
 
     auto launch_kernel = [&](auto NC) {
         constexpr int kNC = decltype(NC)::value;
-        if (n_t <= 32) {
+        const int64_t split_n_t = 32;
+        if (n_t <= split_n_t) {
             const dim3 blocks(n_s, (nr + threads - 1) / threads, 1);
             const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, stream);
             ggml_cuda_kernel_launch(ssm_conv<T, apply_silu, threads, kNC>, launch_params, src0, src1, bias, src0_nb0, src0_nb1,
                                                                         src0_nb2, src1_nb1, dst, dst_nb0, dst_nb1, dst_nb2, n_t);
         } else {
-            const int64_t split_n_t = 32;
             dim3          blocks(n_s, (nr + threads - 1) / threads, (n_t + split_n_t - 1) / split_n_t);
             const size_t  smem_size = threads * (kNC - 1 + split_n_t) * sizeof(float);
             ssm_conv_long_token<T, apply_silu, threads, kNC, split_n_t><<<blocks, threads, smem_size, stream>>>(

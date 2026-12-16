@@ -4541,6 +4541,8 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
     }
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_BF16, {2 * 4, 1024, 2, 1}, {4, 1024, 1, 1}, true));
     test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_BF16, {4 - 1 + 64, 1024, 2, 1}, {4, 1024, 1, 1}, false));
+    // n_t > 32 and not a multiple of 32
+    test_cases.emplace_back(new test_ssm_conv_bias_silu(GGML_TYPE_F32, {4 - 1 + 37, 1024, 2, 1}, {4, 1024, 1, 1}, true));
 
     for (bool use_silu : {false, true}) {
         for (bool has_state_cpy : {false, true}) {
