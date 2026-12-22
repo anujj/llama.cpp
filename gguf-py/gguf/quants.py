@@ -787,11 +787,15 @@ class MXFP6_E2M3(__Quant, qtype=GGMLQuantizationType.MXFP6_E2M3):
     def quantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         n_blocks = blocks.shape[0]
 
+        # a NaN or Inf input makes the scale NaN (0xFF) and the elements zero, like the C reference
+        nonfinite = ~np.isfinite(blocks).all(axis=-1, keepdims=True)
+        blocks = np.where(nonfinite, np.float32(0.0), blocks)
+
         amax = abs(blocks).max(axis=-1, keepdims=True)
 
         with np.errstate(divide="ignore", invalid="ignore"):
             e = np.where(amax > 0, np.floor(np.log2(amax)) - 2 + 127, 0)
-        e = np.clip(np.where(np.isfinite(e), e, 254), 0, 254).astype(np.uint8)
+        e = np.clip(e, 0, 254).astype(np.uint8)
 
         # |x| / 2^(e - 127) * 8, compared with the E2M3 values times 8; ties go to the even code, like the C reference
         d = np.ldexp(np.float32(1.0), e.astype(np.int32) - 127).astype(np.float32)
@@ -808,6 +812,7 @@ class MXFP6_E2M3(__Quant, qtype=GGMLQuantizationType.MXFP6_E2M3):
 
         sign = ((blocks < 0) & (best != 0)).astype(np.uint8) << np.uint8(5)
         qs = cls.pack_codes(best | sign)
+        e = np.where(nonfinite, np.uint8(0xFF), e)
 
         return np.concatenate([e, qs], axis=-1)
 
@@ -815,9 +820,10 @@ class MXFP6_E2M3(__Quant, qtype=GGMLQuantizationType.MXFP6_E2M3):
     def dequantize_blocks(cls, blocks: np.ndarray) -> np.ndarray:
         e, qs = np.hsplit(blocks, [1])
 
-        # ggml_e8m0_to_fp32(e) / 8 in FP32, like the C code (no NaN special case: 0xFF decodes to inf)
+        # ggml_e8m0_to_fp32(e) / 8 in FP32, like the C code; 0xFF is NaN (OCP MX v1.1 sec 5.1)
         with np.errstate(over="ignore", invalid="ignore"):
             d = np.ldexp(np.float64(1.0), e.astype(np.int32) - 127).astype(np.float32) * np.float32(0.125)
+        d = np.where(e == 0xFF, np.float32(np.nan), d)
 
         codes = cls.unpack_codes(qs)
         values = np.array(cls.kvalues + tuple(-v for v in cls.kvalues), dtype=np.float32)

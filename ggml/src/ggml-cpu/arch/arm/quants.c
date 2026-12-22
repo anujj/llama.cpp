@@ -856,11 +856,11 @@ void ggml_vec_dot_mxfp6_e2m3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, con
 
         const int32x4_t p = ggml_vdotq_s32(ggml_vdotq_s32(vdupq_n_s32(0), q6[0], vld1q_s8(y[ib].qs)), q6[1], vld1q_s8(y[ib].qs + 16));
 
-        sumf += GGML_E8M0_TO_FP32_HALF(x[ib].e) * 0.25f * GGML_CPU_FP16_TO_FP32(y[ib].d) * vaddvq_s32(p);
+        sumf += GGML_CPU_MXFP6_SCALE(x[ib].e) * GGML_CPU_FP16_TO_FP32(y[ib].d) * vaddvq_s32(p);
     }
 #endif
     for (; ib < nb; ++ib) {
-        const float d = GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_E8M0_TO_FP32_HALF(x[ib].e)*0.25f;
+        const float d = GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_CPU_MXFP6_SCALE(x[ib].e);
         int sumi = 0;
         for (int j = 0; j < QK_MXFP6/4; ++j) {
             const uint8_t * q = x[ib].qs + 3*j;

@@ -356,8 +356,7 @@ void ggml_vec_dot_mxfp6_e2m3_q8_0_generic(int n, float * GGML_RESTRICT s, size_t
     float sumf = 0;
 
     for (int ib = 0; ib < nb; ++ib) {
-        // kvalues_mxfp6_e2m3 holds the values times 8: 2^(e-128) / 4 = 2^(e-127) / 8
-        const float d = GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_E8M0_TO_FP32_HALF(x[ib].e)*0.25f;
+        const float d = GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_CPU_MXFP6_SCALE(x[ib].e);
 
         int sumi = 0;
         for (int j = 0; j < QK_MXFP6/4; ++j) {

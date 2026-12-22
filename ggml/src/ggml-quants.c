@@ -410,16 +410,27 @@ void quantize_row_mxfp6_e2m3_ref(const float * GGML_RESTRICT x, block_mxfp6_e2m3
         const float * xb = x + i*qk;
 
         float amax = 0.0f;
+        bool  has_nonfinite = false;
         for (int j = 0; j < qk; j++) {
-            if (amax < fabsf(xb[j])) {
-                amax = fabsf(xb[j]);
+            const float ax = fabsf(xb[j]);
+            if (!isfinite(ax)) {
+                has_nonfinite = true;
+            } else if (amax < ax) {
+                amax = ax;
             }
         }
 
-        // OCP MX scale: largest power of two such that amax/scale has the exponent of the largest E2M3 value (emax = 2)
+        // OCP MX v1.1 sec 6.3: a NaN or Inf input makes the scale NaN (0xFF). The elements are implementation-defined: use zero.
+        if (has_nonfinite) {
+            y[i].e = 0xFF;
+            memset(y[i].qs, 0, sizeof(y[i].qs));
+            continue;
+        }
+
+        // OCP MX scale: largest power of two such that amax/scale has the exponent of the largest E2M3 value (emax = 2), no expAdj (optional in v1.1)
         int e = 0;
         if (amax > 0.0f) {
-            e = isfinite(amax) ? (int) floorf(log2f(amax)) - 2 + 127 : 254;
+            e = (int) floorf(log2f(amax)) - 2 + 127;
             e = e < 0 ? 0 : (e > 254 ? 254 : e);
         }
         y[i].e = (uint8_t) e;

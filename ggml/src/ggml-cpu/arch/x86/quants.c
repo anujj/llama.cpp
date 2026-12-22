@@ -1132,14 +1132,14 @@ void ggml_vec_dot_mxfp6_e2m3_q8_0(int n, float * GGML_RESTRICT s, size_t bs, con
         const __m256i q6  = _mm256_sub_epi8(_mm256_xor_si256(mag, neg), neg);
         const __m256i q8  = _mm256_loadu_si256((const __m256i *) y[ib].qs);
         const __m256i p   = _mm256_madd_epi16(mul_add_epi8(q6, q8), mone);
-        const __m256 scale = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_CPU_E8M0_TO_FP32_HALF(x[ib].e)*0.25f);
+        const __m256 scale = _mm256_set1_ps(GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_CPU_MXFP6_SCALE(x[ib].e));
         accum = _mm256_fmadd_ps(scale, _mm256_cvtepi32_ps(p), accum);
     }
 
     sumf = hsum_float_8(accum);
 #endif
     for (; ib < nb; ++ib) {
-        const float d = GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_CPU_E8M0_TO_FP32_HALF(x[ib].e)*0.25f;
+        const float d = GGML_CPU_FP16_TO_FP32(y[ib].d)*GGML_CPU_MXFP6_SCALE(x[ib].e);
         int sumi = 0;
         for (int j = 0; j < QK_MXFP6/4; ++j) {
             const uint8_t * q = x[ib].qs + 3*j;
